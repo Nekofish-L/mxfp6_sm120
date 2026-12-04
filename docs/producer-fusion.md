@@ -68,3 +68,47 @@ checks pass. The existing stress harness passes 28 boundary row sizes,
 launches and reset barriers. The rebuilt wheel contains the tested shared library.
 
 [Raw preparation timings](tp2-scale-initialization.json) record the component measurement. Full-model experiment contracts and fidelity checks remain in [Mach's development results](https://github.com/troycheng/vllm-mach/blob/7e841db8dc07b1d8329d10ef14ea0cbe45a3f074/docs/tp2-optimization-results.md); component timings are not HTTP service gains.
+
+## Qwen4-35B-A3B gated residual decode
+
+`qwen4_gr_decode` accepts a 16-byte-aligned contiguous BF16 matrix of one
+to 64 tokens immediately after the model's grouped RMSNorm or combined
+residual update and RMSNorm. Each row contains four streams of 2048
+channels. Reorder both checkpoint weights and their logical UE8M0 scales
+once at load time. The reorder preserves the packed six-bit storage size.
+
+```python
+from mxfp6 import pack_qwen4_gr_weight, qwen4_gr_decode
+
+down = pack_qwen4_gr_weight(down_weight, down_weight_scale)
+up = pack_qwen4_gr_weight(up_weight, up_weight_scale)
+mixed, injection = qwen4_gr_decode(xn, down, up, injection_weight)
+```
+
+The regular decoder modules supply a BF16 injection weight of shape
+`[4,8192]`. Omit it for the final mixer. The operation returns BF16
+`mixed[M,2048]` and optional raw injection logits `[M,4]`. Each call owns
+its temporary storage. FP32 split-K reduction order can change the final
+rounded values.
+
+The GPU performs three stages.
+
+1. Quantize the normalized input in groups of 32, compute MXFP6 down
+   projection partial sums over 32 K slices, and compute BF16 injection
+   partial sums from the original input.
+2. Reduce partial sums, round down to BF16, apply
+   `SiLU(down.float() / 4)`, round to BF16, and quantize for up.
+3. Compute up, round to BF16, and apply sigmoid and the mean across the four
+   gated input streams inside the up kernel.
+
+On RTX 5090 the default schedule uses a single cooperative launch at one
+token, splits after stage 1 at 2–16 tokens, and launches each stage
+independently at 17–64 tokens. Use the explicit schedules `single`,
+`after_partials`, `after_quant`, and `three` to compare these boundaries.
+The caller selects this API for eligible GR reads. Larger batches use the
+model's existing projection path.
+
+`benchmarks/benchmark_qwen4_gr.py` takes the MXFP6 checkpoint via `--model`,
+the matched BF16-GR checkpoint via `--bf16-gr`, and an output path via
+`--csv`. It requires the Qwen4 vLLM kernels and times CUDA Graph replay
+across all 81 GR weight pairs with matching normalized inputs.
