@@ -69,46 +69,39 @@ launches and reset barriers. The rebuilt wheel contains the tested shared librar
 
 [Raw preparation timings](tp2-scale-initialization.json) record the component measurement. Full-model experiment contracts and fidelity checks remain in [Mach's development results](https://github.com/troycheng/vllm-mach/blob/7e841db8dc07b1d8329d10ef14ea0cbe45a3f074/docs/tp2-optimization-results.md); component timings are not HTTP service gains.
 
-## Qwen4-35B-A3B gated residual decode
+## Qwen4-35B-A3B gated residual (`qwen4_gr_decode` & `qwen4_gr_forward`)
 
-`qwen4_gr_decode` accepts a 16-byte-aligned contiguous BF16 matrix of one
-to 64 tokens immediately after the model's grouped RMSNorm or combined
-residual update and RMSNorm. Each row contains four streams of 2048
-channels. Reorder both checkpoint weights and their logical UE8M0 scales
-once at load time. The reorder preserves the packed six-bit storage size.
+Two explicit SM120 APIs cover Qwen4-35B-A3B-MXFP6 Gated Residual (4 streams × 2048 channels, `K=8192`, `r=256`). See [qwen4-gr-fusion-analysis.md](qwen4-gr-fusion-analysis.md) for the full B0–B7 fusion boundary analysis, Nsight Compute breakdown, and 81-station RTX 5090 benchmarks.
+
+`pack_qwen4_gr_weight` reorders checkpoint MXFP6 weights and logical UE8M0 scales once at load time (preserving packed 6-bit storage size). For `up` (`[8192, 256]`), it automatically interleaves the four streams `[4, 2048] -> [2048, 4]` so `up` warps reduce the 4 gated streams in registers without materializing `g [M, 8192]`.
 
 ```python
-from mxfp6 import pack_qwen4_gr_weight, qwen4_gr_decode
+from mxfp6 import pack_qwen4_gr_weight, qwen4_gr_decode, qwen4_gr_forward
 
 down = pack_qwen4_gr_weight(down_weight, down_weight_scale)
 up = pack_qwen4_gr_weight(up_weight, up_weight_scale)
+
+# Post-norm decode (M=1..64, backward-compatible):
 mixed, injection = qwen4_gr_decode(xn, down, up, injection_weight)
+
+# Full upstream + internal + downstream fused GR (all M=1..2048+):
+res_out, mixed, x_fp8, x_sf, injection, se_gate = qwen4_gr_forward(
+    residual, norm_weight, down, up,
+    prev_block_output=prev_y, prev_injection=prev_inj,
+    injection_weight=injection_weight,
+    down_cutlass=(down_weight, down_weight_scale_packed),
+    up_cutlass=(up_weight, up_weight_scale_packed),
+    shared_expert_gate_weight=se_gate_weight,
+    emit_mxfp8=True, schedule="auto",
+)
 ```
 
-The regular decoder modules supply a BF16 injection weight of shape
-`[4,8192]`. Omit it for the final mixer. The operation returns BF16
-`mixed[M,2048]` and optional raw injection logits `[M,4]`. Each call owns
-its temporary storage. FP32 split-K reduction order can change the final
-rounded values.
+`qwen4_gr_forward` supports all token counts `M >= 1` via three PDL-overlapped auto-dispatch regimes:
 
-The GPU performs three stages.
+1. **Decode (`M <= 128`, 3-Launch PDL)**: fused `combine_norm + quant_xn` -> L1-direct Split-K W6A8 `down` + parallel Tensor Core `m16n8k16` BF16 `inject` + last-CTA atomic `SiLU(z/4) + quant_h` -> stream-interleaved `up + gate_mix` + bit-exact downstream MXFP8 (`x_fp8`, CUTLASS packed `x_sf`) + optional fused `shared_expert_gate [1, 2048]`.
+2. **Mid-batch (`129 <= M <= 256`, 4-Launch Hybrid PDL)**: custom Split-K `down + inject` emitting CUTLASS-packed `h_sf` -> CUTLASS TMA Cooperative `up` -> vectorized `gate_mix + MXFP8 + se_gate`.
+3. **Prefill (`M > 256`, 5-Launch CUTLASS TMA + Fused Glue PDL)**: L2-resident 1024-token chunking (`kL2ChunkM=1024`, aligned to 128-row scale tiles) combining zero-spill 4-CTA/tok `combine_norm_quant_inject` -> CUTLASS Stream-K Split-K `down` -> `silu_quant_h_and_inj` -> CUTLASS TMA Cooperative `up` -> `gate_mix + MXFP8 + se_gate`.
 
-1. Quantize the normalized input in groups of 32, compute MXFP6 down
-   projection partial sums over 32 K slices, and compute BF16 injection
-   partial sums from the original input.
-2. Reduce partial sums, round down to BF16, apply
-   `SiLU(down.float() / 4)`, round to BF16, and quantize for up.
-3. Compute up, round to BF16, and apply sigmoid and the mean across the four
-   gated input streams inside the up kernel.
+All outputs (`x_fp8`, `x_sf`) match `mxfp6.quantize_mxfp8(mixed)` bit-exactly (`torch.equal`), including initialized UE8M0 padding bytes (127), and support changing-input CUDA Graph replay via self-resetting atomic counters and Stream-K barrier reinitialization.
 
-On RTX 5090 the default schedule uses a single cooperative launch at one
-token, splits after stage 1 at 2–16 tokens, and launches each stage
-independently at 17–64 tokens. Use the explicit schedules `single`,
-`after_partials`, `after_quant`, and `three` to compare these boundaries.
-The caller selects this API for eligible GR reads. Larger batches use the
-model's existing projection path.
-
-`benchmarks/benchmark_qwen4_gr.py` takes the MXFP6 checkpoint via `--model`,
-the matched BF16-GR checkpoint via `--bf16-gr`, and an output path via
-`--csv`. It requires the Qwen4 vLLM kernels and times CUDA Graph replay
-across all 81 GR weight pairs with matching normalized inputs.
+`benchmarks/benchmark_qwen4_gr.py` benchmarks all 81 real GR weight stations from `--model` vs `--bf16-gr` in both post-norm mode and full end-to-end mode (`--full`).
