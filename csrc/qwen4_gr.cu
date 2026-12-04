@@ -251,8 +251,9 @@ __global__ void quant_xn_logical_kernel(const BFloat* xn,
 // Stage A2 (Large-M): 4 CTAs/token combine_norm + CUTLASS-packed quant_xn + lock-free atomic inject
 // ZERO register spill (8 BF16/thread), ZERO __threadfence()!
 // ============================================================================
-template <bool HasCombine, bool HasPrevInj, bool HasInject, bool Pdl>
-__global__ void combine_norm_quant_inject_4cta_kernel(
+template <bool HasCombine, bool HasPrevInj, bool HasInject, bool Pdl, bool PeerReduced>
+__device__ __forceinline__ void combine_norm_quant_inject_row(
+    int t, int s, uint4 reduced,
     const BFloat* res,
     const BFloat* prev_y,
     const BFloat* prev_inj,
@@ -265,9 +266,6 @@ __global__ void combine_norm_quant_inject_4cta_kernel(
     float* __restrict__ inj_f32,  // [M, 4], zero-init & reset by K3
     float eps,
     int m) {
-  int bid = blockIdx.x;
-  int t = bid / Streams;
-  int s = bid % Streams;
   int tid = threadIdx.x;
   int lane = tid % 32;
   int warp = tid / 32;
@@ -289,7 +287,11 @@ __global__ void combine_norm_quant_inject_4cta_kernel(
   BFloat r_bf[8];
   float r_f[8];
   if constexpr (HasCombine) {
-    uint4 y_raw = *reinterpret_cast<const uint4*>(prev_y + t * Hidden + c);
+    uint4 y_raw;
+    if constexpr (PeerReduced)
+      y_raw = reduced;
+    else
+      y_raw = *reinterpret_cast<const uint4*>(prev_y + t * Hidden + c);
     const BFloat* y_ptr = reinterpret_cast<const BFloat*>(&y_raw);
     float scale = 1.0f;
     if constexpr (HasPrevInj) scale = 2.0f * fast_sigmoid(float(prev_inj[t * Streams + s]) * 0.25f);
@@ -313,7 +315,8 @@ __global__ void combine_norm_quant_inject_4cta_kernel(
   for (int j = 0; j < 8; ++j) sq = fmaf(r_f[j], r_f[j], sq);
 #pragma unroll
   for (int d = 16; d > 0; d >>= 1) sq += __shfl_xor_sync(Mask, sq, d);
-  __shared__ float s_sq[8];
+  __shared__ float squares[PeerReduced ? Streams : 1][8];
+  auto& s_sq = squares[threadIdx.y];
   if (lane == 0) s_sq[warp] = sq;
   __syncthreads();
   float total_sq = (lane < 8) ? s_sq[lane] : 0.f;
@@ -370,7 +373,8 @@ __global__ void combine_norm_quant_inject_4cta_kernel(
 #pragma unroll
       for (int d = 16; d > 0; d >>= 1) dot[b] += __shfl_xor_sync(Mask, dot[b], d);
     }
-    __shared__ float s_inj[8][4];
+    __shared__ float dots[PeerReduced ? Streams : 1][8][4];
+    auto& s_inj = dots[threadIdx.y];
     if (lane == 0) {
 #pragma unroll
       for (int b = 0; b < 4; ++b) s_inj[warp][b] = dot[b];
@@ -382,6 +386,101 @@ __global__ void combine_norm_quant_inject_4cta_kernel(
       for (int w = 0; w < 8; ++w) sum += s_inj[w][lane];
       atomicAdd(&inj_f32[t * 4 + lane], sum);
     }
+  }
+}
+
+template <bool HasCombine, bool HasPrevInj, bool HasInject, bool Pdl>
+__global__ void combine_norm_quant_inject_4cta_kernel(
+    const BFloat* res,
+    const BFloat* prev_y,
+    const BFloat* prev_inj,
+    const BFloat* __restrict__ norm_w,
+    const BFloat* __restrict__ inj_w,
+    BFloat* res_out,
+    BFloat* xn_out,
+    uint8_t* __restrict__ xn_fp8,
+    uint8_t* __restrict__ xn_sf_packed,
+    float* __restrict__ inj_f32,  // [M, 4], zero-init & reset by K3
+    float eps,
+    int m) {
+  combine_norm_quant_inject_row<HasCombine, HasPrevInj, HasInject, Pdl, false>(
+      blockIdx.x / Streams, blockIdx.x % Streams, uint4{},
+      res, prev_y, prev_inj, norm_w, inj_w, res_out, xn_out, xn_fp8, xn_sf_packed,
+      inj_f32, eps, m);
+}
+
+constexpr int kTp2Blocks = 96;
+constexpr int kTp2Rows = 1024;
+
+// Each BF16 lane encodes its own readiness. Publish -0 for +0, reserving +0
+// for empty slots. Both peers must run identical calls on one ordered stream.
+__device__ __forceinline__ unsigned encode_lane_pair(unsigned word) {
+  if (!(word & 0xffffu)) word |= 0x8000u;
+  if (!(word >> 16)) word |= 0x80000000u;
+  return word;
+}
+
+__device__ __forceinline__ bool pair_ready(unsigned word) {
+  return (word & 0xffffu) && (word >> 16);
+}
+
+__device__ __forceinline__ void publish(uint4* slot, uint4 value) {
+  asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};" ::
+      "l"(slot), "r"(value.x), "r"(value.y), "r"(value.z), "r"(value.w) : "memory");
+}
+
+__device__ __forceinline__ uint4 receive(const uint4* slot) {
+  uint4 v;
+  do {
+    asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" :
+        "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(slot) : "memory");
+  } while (!(pair_ready(v.x) && pair_ready(v.y) && pair_ready(v.z) && pair_ready(v.w)));
+  return v;
+}
+
+__device__ __forceinline__ unsigned add_pair(unsigned a, unsigned b) {
+  unsigned c;
+  asm("add.rn.bf16x2 %0, %1, %2;" : "=r"(c) : "r"(a), "r"(b));
+  return c;
+}
+
+__global__ void tp2_combine_norm_quant_inject(
+    uint4* local, uint4* peer, unsigned* epochs,
+    const BFloat* res,
+    const BFloat* prev_y,
+    const BFloat* prev_inj,
+    const BFloat* __restrict__ norm_w,
+    const BFloat* __restrict__ inj_w,
+    BFloat* res_out,
+    BFloat* xn_out,
+    uint8_t* __restrict__ xn_fp8,
+    uint8_t* __restrict__ xn_sf_packed,
+    float* __restrict__ inj_f32,  // [M, 4], zero-init & reset by K3
+    float eps,
+    int m) {
+  constexpr int lanes = Hidden / 8;
+  __shared__ uint4 reduced[lanes];
+  __shared__ unsigned bank;
+  if (threadIdx.x == 0 && threadIdx.y == 0)
+    bank = (epochs[blockIdx.x]++) & 1;
+  __syncthreads();
+  for (int t = blockIdx.x; t < m; t += gridDim.x) {
+    if (threadIdx.y == 0) {
+      int idx = t * lanes + threadIdx.x;
+      int slot = bank * kTp2Rows * lanes + idx;
+      uint4 a = reinterpret_cast<const uint4*>(prev_y)[idx];
+      publish(peer + slot, make_uint4(encode_lane_pair(a.x), encode_lane_pair(a.y),
+                                     encode_lane_pair(a.z), encode_lane_pair(a.w)));
+      uint4 b = receive(local + slot);
+      reduced[threadIdx.x] = make_uint4(add_pair(a.x, b.x), add_pair(a.y, b.y),
+                                        add_pair(a.z, b.z), add_pair(a.w, b.w));
+      publish(local + slot, uint4{});
+    }
+    __syncthreads();
+    combine_norm_quant_inject_row<true, true, true, false, true>(
+        t, threadIdx.y, reduced[threadIdx.x], res, prev_y, prev_inj, norm_w, inj_w,
+        res_out, xn_out, xn_fp8, xn_sf_packed, inj_f32, eps, m);
+    __syncthreads();
   }
 }
 
@@ -1507,7 +1606,8 @@ fused_gr_forward(
     const std::optional<at::Tensor>& se_gate_w,
     double eps,
     bool emit_mxfp8,
-    c10::string_view schedule) {
+    c10::string_view schedule, const std::optional<at::Tensor>& tp2_recv,
+    const std::optional<at::Tensor>& tp2_send, const std::optional<at::Tensor>& tp2_epochs) {
   TORCH_CHECK(res.is_cuda() && res.scalar_type() == at::kBFloat16 && res.is_contiguous() &&
                   res.dim() == 2 && res.size(0) >= 1 && res.size(1) == Input,
               "expected contiguous CUDA BF16 residual [M,8192]");
@@ -1536,6 +1636,33 @@ fused_gr_forward(
                   mode == "hybrid" || mode == "large",
               "unknown qwen4_gr_forward schedule: ", mode);
 
+  TORCH_CHECK(tp2_recv.has_value() == tp2_send.has_value() &&
+              tp2_recv.has_value() == tp2_epochs.has_value(), "incomplete TP2 GR workspace");
+  if (tp2_recv) {
+    TORCH_CHECK((m == kTp2Rows || m == 2 * kTp2Rows) &&
+                mode == "large" && has_cutlass_down && has_cutlass_up &&
+                prev_y && prev_inj && injection && props->cooperativeLaunch &&
+                props->multiProcessorCount >= kTp2Blocks,
+                "TP2 GR requires local partials, both injections and 1024 or 2048 large-mode rows");
+    for (const auto& box : {*tp2_recv, *tp2_send}) {
+      TORCH_CHECK(box.is_contiguous() && box.device() == res.device() &&
+                  box.scalar_type() == at::kBFloat16 && box.numel() == 2 * kTp2Rows * Hidden,
+                  "invalid TP2 GR mailbox");
+      check_aligned(box, 16);
+    }
+    const auto& epoch = *tp2_epochs;
+    TORCH_CHECK(epoch.device() == res.device() && epoch.scalar_type() == at::kInt &&
+                epoch.is_contiguous() && epoch.numel() == kTp2Blocks &&
+                tp2_recv->data_ptr() != tp2_send->data_ptr(),
+                "invalid TP2 GR epoch or aliased peer mailbox");
+    for (const auto& [tensor, width] :
+         {std::pair{*prev_y, Hidden}, std::pair{*prev_inj, Streams}}) {
+      TORCH_CHECK(tensor.device() == res.device() && tensor.scalar_type() == at::kBFloat16 &&
+                  tensor.is_contiguous() && tensor.sizes() == at::IntArrayRef({m, width}),
+                  "invalid TP2 GR block output or previous injection");
+    }
+    check_aligned(*prev_y, 16);
+  }
   auto& sc = get_scratch();
   constexpr int kL2ChunkM = 1024;
   int scratch_m = (mode == "large" && m > kL2ChunkM) ? kL2ChunkM : m;
@@ -1753,7 +1880,20 @@ fused_gr_forward(
                  res_out_c, xn_ptr, xn_fp8_ptr, xn_sf_ptr,
                  sc.inj_f32.data_ptr<float>(), static_cast<float>(eps), cm);
     };
-    if (hc && hpi && hi)       launch_k1_lg.template operator()<true, true, true>();
+    if (tp2_recv.has_value()) {
+      // Cooperative launch guarantees all polling blocks can reside together.
+      // Alternate fixed-size banks per 1024-row chunk, including across graph replays.
+      auto local = static_cast<uint4*>(tp2_recv->data_ptr());
+      auto peer = static_cast<uint4*>(tp2_send->data_ptr());
+      auto epochs = static_cast<unsigned*>(tp2_epochs->data_ptr());
+      const auto* nw = static_cast<const BFloat*>(norm_w.data_ptr());
+      auto inj_out = sc.inj_f32.data_ptr<float>();
+      auto epsilon = static_cast<float>(eps);
+      void* params[] = {&local, &peer, &epochs, &res_c, &py_c, &pinj_c, &nw, &inj_ptr,
+                        &res_out_c, &xn_ptr, &xn_fp8_ptr, &xn_sf_ptr, &inj_out, &epsilon, &cm};
+      C10_CUDA_CHECK(cudaLaunchCooperativeKernel(reinterpret_cast<void*>(tp2_combine_norm_quant_inject),
+                     dim3(kTp2Blocks), dim3(256, Streams), params, 0, stream));
+    } else if (hc && hpi && hi)       launch_k1_lg.template operator()<true, true, true>();
     else if (hc && !hpi && hi) launch_k1_lg.template operator()<true, false, true>();
     else if (hc && hpi && !hi) launch_k1_lg.template operator()<true, true, false>();
     else if (hc && !hpi && !hi) launch_k1_lg.template operator()<true, false, false>();
@@ -1824,7 +1964,8 @@ gr_forward_meta(
     const std::optional<at::Tensor>& injection,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
     const std::optional<at::Tensor>&, const std::optional<at::Tensor>&,
-    const std::optional<at::Tensor>& se_gate_w, double, bool emit_mxfp8, c10::string_view) {
+    const std::optional<at::Tensor>& se_gate_w, double, bool emit_mxfp8, c10::string_view, const std::optional<at::Tensor>&,
+    const std::optional<at::Tensor>&, const std::optional<at::Tensor>&) {
   auto m = res.sym_size(0);
   auto res_out = prev_y ? res.new_empty_symint({m, Input}) : res;
   auto x_mix = res.new_empty_symint({m, Hidden});
@@ -1854,7 +1995,7 @@ TORCH_LIBRARY_FRAGMENT(mxfp6, m) {
       "qwen4_gr_forward(Tensor res, Tensor? prev_y, Tensor? prev_inj, Tensor norm_w, "
       "Tensor down, Tensor ds, Tensor up, Tensor us, Tensor? injection=None, "
       "Tensor? dw_raw=None, Tensor? ds_packed=None, Tensor? uw_raw=None, Tensor? us_packed=None, "
-      "Tensor? se_gate_w=None, float eps=1e-6, bool emit_mxfp8=True, str schedule=\"auto\") -> "
+      "Tensor? se_gate_w=None, float eps=1e-6, bool emit_mxfp8=True, str schedule=\"auto\", Tensor(a!)? tp2_recv=None, Tensor(b!)? tp2_send=None, Tensor(c!)? tp2_epochs=None) -> "
       "(Tensor, Tensor, Tensor?, Tensor?, Tensor?, Tensor?)");
 }
 

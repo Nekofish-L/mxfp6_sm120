@@ -158,3 +158,107 @@ def test_compile_and_input_validation(weights):
     offset = torch.empty(x.numel() + 1, device=x.device, dtype=x.dtype)[1:].view_as(x)
     with pytest.raises(RuntimeError, match="aligned"):
         call(offset)
+
+
+def _check_tp2_graphs(rank, store_path):
+    import datetime
+    import torch.distributed as dist
+    import torch.distributed._symmetric_memory as symm_mem
+
+    torch.cuda.set_device(rank)
+    dist.init_process_group(
+        "nccl",
+        init_method=f"file://{store_path}",
+        rank=rank,
+        world_size=2,
+        device_id=torch.device("cuda", rank),
+        timeout=datetime.timedelta(seconds=90),
+    )
+    try:
+        torch.manual_seed(513)
+        device = torch.device("cuda", rank)
+
+        def projection(n, k):
+            w = torch.randn(n, k, device=device, dtype=torch.bfloat16) * k**-0.5
+            p = mxfp6.quantize_mxfp6(w)
+            raw = p.values.reshape(n, -1), p.scales
+            return mxfp6.pack_qwen4_gr_weight(
+                raw[0], mxfp6.unpack_scales(p.scales, n, k)
+            ), raw
+
+        down, dw = projection(256, 8192)
+        up, uw = projection(8192, 256)
+        box = symm_mem.empty((2, 1024, 2048), device=device, dtype=torch.bfloat16)
+        handle = symm_mem.rendezvous(box, dist.group.WORLD.group_name)
+        peer = handle.get_buffer(1 - rank, box.shape, box.dtype)
+        box.zero_()
+        workspace = box, peer, torch.zeros(96, device=device, dtype=torch.int32)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        def bf(*shape):
+            return torch.randn(*shape, dtype=torch.bfloat16, device=device)
+
+        w = bf(8192)
+        # One nonzero coefficient per injected branch makes the FP32 atomic
+        # reduction exact, independently of which CTA wins the race.
+        iw = torch.zeros(4, 8192, device=device, dtype=w.dtype)
+        iw[:, 91] = 1
+        cases = {}
+        for rows in (1024, 2048):
+            residual, partial, gate = bf(rows, 8192), bf(rows, 2048), bf(rows, 4)
+            args = dict(
+                prev_injection=gate, injection_weight=iw, down_cutlass=dw, up_cutlass=uw
+            )
+
+            def run():
+                return mxfp6.qwen4_gr_forward(
+                    residual,
+                    w,
+                    down,
+                    up,
+                    prev_block_output=partial,
+                    tp2_workspace=workspace,
+                    **args,
+                )
+
+            run()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                out = run()
+            cases[rows] = graph, residual, partial, args, out
+        torch.manual_seed(22 + rank)
+        for rows in (1024, 2048, 1024, 1024, 2048, 2048):
+            graph, residual, partial, args, out = cases[rows]
+            partial.normal_()
+            partial[:, ::13] = 0
+            partial[:, 1::17] = -0.0
+            summed = partial.clone()
+            dist.all_reduce(summed)
+            ref = mxfp6.qwen4_gr_forward(
+                residual, w, down, up, prev_block_output=summed, **args
+            )
+            graph.replay()
+            for actual, expected in zip(out, ref):
+                if expected is None:
+                    assert actual is None
+                else:
+                    assert torch.equal(actual, expected)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_tp2_prefill_graphs_reuse_mailboxes(tmp_path):
+    if (
+        torch.cuda.device_count() < 2
+        or torch.cuda.get_device_capability(1) != (12, 0)
+        or not torch.cuda.can_device_access_peer(0, 1)
+        or min(
+            torch.cuda.get_device_properties(i).multi_processor_count for i in (0, 1)
+        )
+        < 96
+    ):
+        pytest.skip("requires two peer-accessible SM120 GPUs with at least 96 SMs")
+    torch.multiprocessing.spawn(
+        _check_tp2_graphs, args=(str(tmp_path / "store"),), nprocs=2
+    )

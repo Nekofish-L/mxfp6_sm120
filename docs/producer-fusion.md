@@ -105,3 +105,21 @@ res_out, mixed, x_fp8, x_sf, injection, se_gate = qwen4_gr_forward(
 All outputs (`x_fp8`, `x_sf`) match `mxfp6.quantize_mxfp8(mixed)` bit-exactly (`torch.equal`), including initialized UE8M0 padding bytes (127), and support changing-input CUDA Graph replay via self-resetting atomic counters and Stream-K barrier reinitialization.
 
 `benchmarks/benchmark_qwen4_gr.py` benchmarks all 81 real GR weight stations from `--model` vs `--bf16-gr` in both post-norm mode and full end-to-end mode (`--full`).
+
+### TP2 prefill reduction in Qwen4 GR
+
+On two peer-accessible SM120 GPUs with at least 96 SMs each, the optional
+`tp2_workspace` argument to `qwen4_gr_forward` fuses addition of the two
+ranks' BF16 block outputs with the large schedule's first combine, norm,
+quantization and injection kernel. It accepts 1024 or 2048 rows, the previous
+injection, the next injection weight and both CUTLASS layouts. All other
+forward arguments and the six outputs retain their usual meaning.
+
+Supply three contiguous tensors on each rank. The first owns two banks of
+1024 × 2048 BF16 values. The second maps the peer's mailbox into the local
+device address space. The third contains 96 local int32 generation counters.
+Zero each rank's mailbox and counters, synchronize both ranks, and retain
+the tensors and peer mappings through graph replay. Use one compute stream
+per rank and issue identical calls in identical order on both ranks.
+Only the local partial block output is reduced. Combined residuals, normalized
+activations, MXFP8 packing and the four injection logits remain local.

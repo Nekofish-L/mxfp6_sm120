@@ -73,6 +73,7 @@ def qwen4_gr_forward(
     eps: float = 1e-6,
     emit_mxfp8: bool = True,
     schedule: str = "auto",
+    tp2_workspace: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -92,6 +93,9 @@ def qwen4_gr_forward(
       - M <= 128:      3-launch PDL full-fused (custom L1-direct Split-K + interleaved up)
       - 129 <= M <= 256: 4-launch PDL hybrid (custom Split-K down + CUTLASS TMA up)
       - M > 256:       5-launch PDL CUTLASS Split-K down + TMA up + fused glue
+    For TP2 prefill, pass (local_mailbox, peer_mailbox, local_epochs) and the
+    unreduced local prev_block_output. Both ranks must issue the same sequence
+    of calls on one stream. See docs/producer-fusion.md for the workspace layout.
     """
     load_library()
     dw_raw, ds_packed = down_cutlass if down_cutlass is not None else (None, None)
@@ -112,4 +116,5 @@ def qwen4_gr_forward(
         eps,
         emit_mxfp8,
         schedule,
+        *(tp2_workspace or ()),
     )
