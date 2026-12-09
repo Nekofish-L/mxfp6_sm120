@@ -1,5 +1,6 @@
 #include <ATen/ATen.h>
 #include <ATen/core/dispatch/Dispatcher.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/library.h>
 #include <optional>
@@ -10,15 +11,8 @@
 
 #define MXFP8_ARGS at::Tensor const& a, at::Tensor const& b, at::Tensor const& sa, at::Tensor const& sb, at::Tensor const& out
 #define MXFP8_NATIVE(NAME) namespace NAME { int64_t mm_out(MXFP8_ARGS, int64_t tactic, int64_t splits, int64_t swizzle, std::optional<at::Tensor> workspace, bool query, int64_t sms); }
-MXFP8_NATIVE(mxfp8_sm120)
-MXFP8_NATIVE(mxfp8_direct)
-MXFP8_NATIVE(mxfp8_dynamic)
-MXFP8_NATIVE(mxfp8_extra)
-MXFP8_NATIVE(mxfp8_wide)
 MXFP8_NATIVE(mxfp8_release_core)
-MXFP8_NATIVE(mxfp8_release_direct)
 #undef MXFP8_NATIVE
-namespace mxfp8_sm120 { void gemv_out(MXFP8_ARGS, int64_t rows); }
 #define MXFP8_FAMILY(NAME, BASE, COUNT, RETURN) namespace mxfp8_##NAME { RETURN mm_out(MXFP8_ARGS, int64_t config); }
 #include "mxfp8_gemm/registry.def"
 #undef MXFP8_FAMILY
@@ -39,37 +33,51 @@ WorkspacePool& workspace_pool() { static WorkspacePool pool; return pool; }
 #include "mxfp8_gemm/dispatch_policy.hpp"
 
 namespace mxfp8_runtime {
-bool core_tactic(int64_t t) { return t >= 0 && t < 96 && t != 30 && !(t >= 80 && t < 86); }
-bool release_direct_base(int64_t t) {
-  return (t >= 43 && t <= 50) || (t >= 58 && t <= 69) || (t >= 86 && t <= 95);
-}
+inline constexpr int64_t kActiveTactics[] = {
+    775, 781, 784,
+    815, 816, 909, 916,
+    1240, 1242, 1246, 1249, 1250, 1251,
+    1260, 1261, 1262, 1263, 1264, 1265, 1266, 1267, 1268,
+};
 bool valid_tactic(int64_t t) {
-  if (core_tactic(t)) return true;
-  if (t >= 300 && t < 500) return core_tactic(t % 100) && !(t % 100 >= 33 && t % 100 <= 36);
-  if (t >= 800 && t < 1100) return t % 100 < 33 && t % 100 != 30;
-  if (t >= 1300 && t < 1600) return release_direct_base(t % 100);
-#define MXFP8_FAMILY(NAME, BASE, COUNT, RETURN) if (t >= BASE && t < BASE + COUNT) return true;
-#include "mxfp8_gemm/registry.def"
-#undef MXFP8_FAMILY
+  for (int64_t id : kActiveTactics) {
+    if (id == t) return true;
+  }
   return false;
 }
 bool stream_k_tactic(int64_t t) {
-  if ((t >= 300 && t < 500) || (t >= 800 && t < 1100)) t %= 100;
-  return (t >= 12 && t <= 16) || t == 39 || t == 40 || t == 42 || t == 51 || t == 57;
+  return t == 815 || t == 816 || t == 916;
 }
 std::vector<int64_t> tactics(bool stream_k_only) {
   std::vector<int64_t> result;
-  for (int64_t t = 0; t < 1600; ++t)
-    if (valid_tactic(t) && (!stream_k_only || stream_k_tactic(t))) result.push_back(t);
+  for (int64_t t : kActiveTactics)
+    if (!stream_k_only || stream_k_tactic(t)) result.push_back(t);
   return result;
 }
+int64_t active_sm_count(c10::DeviceIndex device = -1) {
+  if (device >= 0) {
+    return at::cuda::getDeviceProperties(device)->multiProcessorCount;
+  }
+  if (at::cuda::is_available()) {
+    return at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+  }
+  return default_policy_sm_count;
+}
 std::vector<int64_t> config_values(LaunchConfig c) { return {c.tactic,c.splits,c.swizzle,c.sms}; }
-std::vector<int64_t> selected_config(int64_t m,int64_t n,int64_t k) { return config_values(select_config(m,n,k)); }
+std::vector<int64_t> selected_config(int64_t m,int64_t n,int64_t k,int64_t sm_count) {
+  TORCH_CHECK(sm_count >= 0, "sm_count must be non-negative");
+  int64_t sms = sm_count > 0 ? sm_count : active_sm_count();
+  return config_values(select_config(m,n,k,sms));
+}
 std::string policy_hash() { return policy_sha256; }
 
 LaunchConfig resolve(at::Tensor const& a, at::Tensor const& b, int64_t tactic, int64_t splits, int64_t swizzle, int64_t sms) {
   TORCH_CHECK(a.dim()==2 && b.dim()==2, "Expected CUDA matrices");
-  auto config = tactic == -1 ? select_config(a.size(0),b.size(0),a.size(1)) : LaunchConfig{tactic,splits,swizzle,sms};
+  TORCH_CHECK(a.is_cuda(), "Expected CUDA matrices");
+  int64_t dev_sms = active_sm_count(a.get_device());
+  int64_t target_sms = sms > 0 ? sms : dev_sms;
+  auto config = tactic == -1 ? select_config(a.size(0),b.size(0),a.size(1),target_sms) : LaunchConfig{tactic,splits,swizzle,sms};
+  if (tactic == -1 && sms > 0) config.sms = sms;
   TORCH_CHECK(valid_tactic(config.tactic), "Unknown MXFP8 tactic: ",config.tactic);
   return config;
 }
@@ -79,22 +87,12 @@ int64_t dispatch_out(MXFP8_ARGS, LaunchConfig c, std::optional<at::Tensor> works
   mxfp8_common::validate_scheduler(c.splits,c.swizzle);
   auto t=c.tactic;
 #define CALL(NS) return NS::mm_out(a,b,sa,sb,out,t,c.splits,c.swizzle,workspace,query,c.sms)
-  if (t >= 1300 && t < 1600) { CALL(mxfp8_release_direct); }
   if (t >= 800 && t < 1100) { CALL(mxfp8_release_core); }
 #define MXFP8_FAMILY(NAME, BASE, COUNT, RETURN) \
   if (t >= BASE && t < BASE + COUNT) { if (!query) mxfp8_##NAME::mm_out(a,b,sa,sb,out,t-BASE); return 0; }
 #include "mxfp8_gemm/registry.def"
 #undef MXFP8_FAMILY
-  auto base = t >= 300 && t < 500 ? t % 100 : t;
-  if (base >= 33 && base <= 36) {
-    if (!query) mxfp8_sm120::gemv_out(a,b,sa,sb,out,int64_t(1) << (base-33));
-    return 0;
-  }
-  if (base >= 70 && base <= 79) { CALL(mxfp8_dynamic); }
-  if (base >= 51 && base <= 57) { CALL(mxfp8_extra); }
-  if (base >= 43) { CALL(mxfp8_direct); }
-  if (base >= 37) { CALL(mxfp8_wide); }
-  CALL(mxfp8_sm120);
+  TORCH_CHECK(false, "Unknown MXFP8 tactic: ", t);
 #undef CALL
 }
 
@@ -167,7 +165,7 @@ TORCH_LIBRARY(mxfp8_sm120,m) {
   m.def("finalize_workspace_planning(Tensor anchor) -> Dict(str, int)");
   m.def("workspace_stats(Tensor anchor) -> Dict(str, int)");
   m.def("workspace_barriers_zero(Tensor anchor) -> bool");
-  m.def("select_config(int m, int n, int k) -> int[]", &mxfp8_runtime::selected_config);
+  m.def("select_config(int m, int n, int k, int sm_count=0) -> int[]", &mxfp8_runtime::selected_config);
   m.def("tactics(bool stream_k_only=False) -> int[]", &mxfp8_runtime::tactics);
   m.def("policy_sha256() -> str", &mxfp8_runtime::policy_hash);
 }

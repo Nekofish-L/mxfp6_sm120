@@ -246,22 +246,11 @@ void mm_out(at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,
 #define RUN(ID,BM,BN,BK,S,WM,W,WK) case ID:launch<BM,BN,BK,S,WM,W,WK>(a,b,sa,sb,out);break
   switch(config) {
     RUN(0,16,8,512,3,1,4,4);
-    RUN(1,64,16,512,2,2,4,1);
     RUN(2,64,8,256,2,2,2,1);
-    RUN(3,128,16,256,2,4,4,1);
-    RUN(4,128,8,256,2,4,4,1);
-    RUN(5,128,16,128,3,8,8,1);
     RUN(6,128,16,128,2,4,4,1);
-    RUN(7,64,16,256,1,2,4,1);
-    RUN(8,128,16,256,1,4,4,1);
     RUN(9,32,16,512,3,1,4,2);
     RUN(10,64,32,256,3,2,4,1);
-    // Compact output widths need more CTAs and CTA-local K parallelism.
     RUN(11,32,32,512,2,1,4,2);
-    // Short K: wider activation tiles reuse each weight load across batches.
-    RUN(12,128,32,256,2,4,4,1);
-    RUN(13,64,64,128,5,2,4,1);
-    RUN(14,128,32,128,4,4,4,1);
     default:TORCH_CHECK(false,"Unknown small-batch configuration");
   }
 #undef RUN

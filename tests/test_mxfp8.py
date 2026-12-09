@@ -78,6 +78,14 @@ def quantize(x):
     return q,sf,reference
 
 
+ACTIVE_TACTICS = [
+    775, 781, 784,
+    815, 816, 909, 916,
+    1240, 1242, 1246, 1249, 1250, 1251,
+    1260, 1261, 1262, 1263, 1264, 1265, 1266, 1267, 1268,
+]
+
+
 @pytest.mark.parametrize('m,n,k',[(1,256,128),(14,256,512),(33,384,256),(129,256,384),(256,128,1024)])
 def test_exact_quantized_input(m,n,k):
     load_library()
@@ -86,16 +94,12 @@ def test_exact_quantized_input(m,n,k):
     b,sb,br=quantize(torch.randn(n,k,device='cuda')*3)
     reference=ar@br.T
     for tactic in api.available_configs():
-        if 550 <= tactic < 556 and k not in (2048, 2560):
-            with pytest.raises(RuntimeError, match="requires K=2048 or K=2560"):
-                mm(a,b,sa,sb,tactic=tactic)
-            continue
-        out=mm(a,b,sa,sb,tactic=tactic,splits=2 if tactic in range(12,17) else 1)
+        out=mm(a,b,sa,sb,tactic=tactic,splits=2 if tactic in (815, 816, 916) else 1)
         error=((out.float()-reference).square().sum()/reference.square().sum()).sqrt()
         assert error < .004, (tactic,error)
 
 
-@pytest.mark.parametrize('tactic', [13, 66, 72, 73, 78, 79, 200, 202, 203, 221, 222, 223, 313, 373, 427, 500, 502, 504, 520, 537, 560, 563, 566, 570, 572, 576, 600, 602, 606, 608, 611, 621, 624, 628, 665, 666, 671, 700, 706, 710, 711, 720, 730, 735, 740, 743, 747, 751, 760, 774, 775, 780, 785, 786, 791, 802, 813, 827, 913, 1014, 1120, 1122, 1125, 1131, 1142, 1145, 1148, 1153, 1162, 1165, 1168, 1173, 1180, 1188, 1192, 1197, 1203, 1344, 1358, 1366, 1390, 1458, 1460, 1569, 1595, 1220, 1225, 1230, 1231])
+@pytest.mark.parametrize('tactic', ACTIVE_TACTICS)
 def test_graph_replays_new_data(tactic):
     load_library()
     a,sa,_=quantize(torch.randn(16,256,device='cuda'))
@@ -117,20 +121,19 @@ def test_graph_replays_new_data(tactic):
         assert ((out.float()-reference).square().sum()/reference.square().sum()).sqrt() < .004
 
 
-@pytest.mark.parametrize("tactic", [0, 760, 780, 813, 1344])
+@pytest.mark.parametrize("tactic", [775, 781, 815, 1240, 1260])
 def test_invalid_inputs(tactic):
     load_library()
     a,sa,_=quantize(torch.randn(16,128,device='cuda'))
     b,sb,_=quantize(torch.randn(128,128,device='cuda'))
     with pytest.raises(RuntimeError,match='scales'):
         mm(a,b,sa[:1],sb,tactic=tactic)
-    with pytest.raises(RuntimeError,match='Unknown'):
-        mm(a,b,sa,sb,tactic=999)
-    with pytest.raises(RuntimeError,match='Unknown'):
-        mm(a,b,sa,sb,tactic=100)
+    for bad in (0, 100, 999):
+        with pytest.raises(RuntimeError,match='Unknown'):
+            mm(a,b,sa,sb,tactic=bad)
 
 
-@pytest.mark.parametrize("tactic", [13, 813, 913, 1013])
+@pytest.mark.parametrize("tactic", [815, 816, 916])
 def test_private_workspaces_on_two_streams(tactic):
     load_library()
     runs=[]
@@ -152,7 +155,7 @@ def test_private_workspaces_on_two_streams(tactic):
         assert error < .004
 
 
-@pytest.mark.parametrize('tactic', [2, 13, 27, 33, 38, 43, 49, 66, 72, 73, 78, 79, 200, 202, 203, 221, 222, 223, 313, 373, 427, 500, 502, 504, 520, 537, 560, 563, 566, 570, 572, 576, 600, 602, 606, 608, 611, 621, 624, 628, 665, 666, 671, 700, 706, 710, 711, 720, 730, 735, 740, 743, 747, 751, 760, 774, 775, 780, 785, 786, 791, 802, 813, 827, 913, 1014, 1120, 1122, 1125, 1131, 1142, 1145, 1148, 1153, 1162, 1165, 1168, 1173, 1180, 1188, 1192, 1197, 1203, 1344, 1358, 1366, 1390, 1458, 1460, 1569, 1595, 1220, 1225, 1230, 1231])
+@pytest.mark.parametrize('tactic', ACTIVE_TACTICS)
 def test_zero_and_varying_group_scales(tactic):
     load_library()
     torch.manual_seed(105)
@@ -167,37 +170,16 @@ def test_zero_and_varying_group_scales(tactic):
     assert torch.count_nonzero(mm(a,b,sa,sb,tactic=tactic)) == 0
 
 
+@pytest.mark.parametrize('tactic', [815, 816, 916])
 @pytest.mark.parametrize('sms',[64,86,128,144])
-def test_stream_k_sm_count(sms):
+def test_stream_k_sm_count(tactic, sms):
     load_library()
     a,sa,ar=quantize(torch.randn(16,2048,device='cuda'))
     b,sb,br=quantize(torch.randn(256,2048,device='cuda'))
-    run=prepare(a,b,sa,sb,tactic=13,sms=sms)
+    run=prepare(a,b,sa,sb,tactic=tactic,sms=sms)
     ref=ar@br.T
     for _ in range(3):
         assert ((run().float()-ref).square().sum()/ref.square().sum()).sqrt() < .004
-
-
-@pytest.mark.parametrize('k', [2048, 2560])
-@pytest.mark.parametrize('m', [14, 33])
-def test_static_shape_graph_changes_both_inputs(m, k):
-    load_library()
-    a,sa,_=quantize(torch.randn(m,k,device='cuda'))
-    b,sb,_=quantize(torch.randn(256,k,device='cuda'))
-    scale=torch.exp2(torch.arange(k//32,device='cuda').float()%16-8).repeat_interleave(32)
-    for tactic in range(550,556):
-        out=torch.empty((m,256),device='cuda',dtype=torch.bfloat16)
-        mm(a,b,sa,sb,out=out,tactic=tactic)
-        graph=torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            mm(a,b,sa,sb,out=out,tactic=tactic)
-        for _ in range(3):
-            aa,ss,ar=quantize(torch.randn(m,k,device='cuda')*scale)
-            bb,tt,br=quantize(torch.randn(256,k,device='cuda')/scale)
-            a.copy_(aa);sa.copy_(ss);b.copy_(bb);sb.copy_(tt)
-            graph.replay()
-            ref=ar@br.T
-            assert ((out.float()-ref).square().sum()/ref.square().sum()).sqrt()<.004
 
 
 @pytest.mark.parametrize('m,n,k', [

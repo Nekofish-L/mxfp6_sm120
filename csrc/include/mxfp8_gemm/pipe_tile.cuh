@@ -466,41 +466,22 @@ void mm_out(at::Tensor const& a, at::Tensor const& b, at::Tensor const& sa,
 #define RUN(ID, BM, BN, S, WM, WN, G, AM, P, TS, H) \
   case ID: launch<BM, BN, S, WM, WN, G, AM, P, TS, H>(a, b, sa, sb, out); break
   switch (config) {
-    // 256x128x128 s2 (TmaScales=false, 96 KiB, 0 spills)
-    RUN(0,  256, 128, 2, 4, 2, 8, false, true,  false, 0);
-    RUN(1,  256, 128, 2, 4, 2, 8, false, false, false, 0);
-    // 32x64x128 s4/s3 (4 warps, TmaScales=true, 52/39 KiB) for small-M/narrow-N 160-CTA waves
-    RUN(2,   32,  64, 4, 2, 2, 4, false, false, true,  1);
-    RUN(3,   32,  64, 3, 2, 2, 4, false, false, true,  1);
-    // 128x256x128 s2 (TmaScales=false, 96 KiB, 0 spills)
-    RUN(4,  128, 256, 2, 2, 4, 8, true,  false, false, 0);
-    // 64x128x128 s4 (TmaScales=false, 96 KiB)
-    RUN(5,   64, 128, 4, 4, 2, 4, false, false, false, 1);
-    // 128x128x128 s3 2x4 balanced warp tile (TmaScales=false, 96 KiB)
-    RUN(6,  128, 128, 3, 2, 4, 8, true,  false, false, 0);
-    RUN(7,  128, 256, 2, 2, 4, 8, true,  false, false, 1);
-    // 128x128x128 s2 (TmaScales=true, 66 KiB) & s3 non-persistent (TmaScales=false, 96 KiB)
-    RUN(8,  128, 128, 2, 4, 2, 8, true,  false, true,  0);
-    RUN(9,  128, 128, 3, 4, 2, 8, false, false, false, 0);
-    RUN(10, 128, 128, 3, 4, 2, 8, true,  false, false, 0);
-    RUN(11, 128, 128, 2, 4, 2, 8, true,  false, true,  1);
-    RUN(12, 128, 128, 3, 2, 4, 8, false, false, false, 2);
-    // 64x128x128 s3 (TmaScales=true, 75 KiB)
-    RUN(13,  64, 128, 3, 4, 2, 4, false, false, true,  1);
-    RUN(14,  64, 128, 3, 4, 2, 8, true,  false, true,  1);
-    // 128x64x128 s4 (TmaScales=false, 96 KiB) & s3 H=1 (TmaScales=true, 75 KiB)
-    RUN(15, 128,  64, 4, 4, 2, 4, false, false, false, 1);
-    RUN(16, 128,  64, 3, 4, 2, 4, false, false, true,  1);
-    // 128x64x128 s3 (TmaScales=true, 75 KiB)
-    RUN(17, 128,  64, 3, 4, 2, 4, true,  false, true,  2);
-    RUN(18, 128,  64, 3, 4, 2, 4, true,  false, true,  0);
-    // 64x64x128 s5/s4 (TmaScales=true, 85/68 KiB)
-    RUN(19,  64,  64, 5, 4, 2, 4, false, false, true,  0);
-    RUN(20,  64,  64, 5, 4, 2, 4, true,  false, true,  2);
-    RUN(21,  64,  64, 4, 4, 2, 4, false, false, true,  1);
-    // 32x128x128 s4/s3 (TmaScales=true, 84/63 KiB, 4 warps)
-    RUN(22,  32, 128, 4, 2, 2, 4, false, false, true,  1);
-    RUN(23,  32, 128, 3, 2, 2, 4, false, false, true,  0);
+    // 0: 256x128x128 s2 (96 KiB, 0 spills) — tall / large-M compute king
+    RUN(0,  256, 128, 2, 4, 2, 8, false, false, false, 0);
+    // 1..2: 128x256x128 s2 (96 KiB, 0 spills) — wide-N compute king (H=0 reused B, H=1 streaming B)
+    RUN(1,  128, 256, 2, 2, 4, 8, true,  false, false, 0);
+    RUN(2,  128, 256, 2, 2, 4, 8, true,  false, false, 1);
+    // 3: 128x128x128 s2 TmaScales (66 KiB) — wide-N M=65..128 & 1-wave short-K prefill
+    RUN(3,  128, 128, 2, 4, 2, 8, true,  false, true,  1);
+    // 4..5: 64x128x128 s3 TmaScales (75 KiB) — M=33..128 & narrow-N prefill (AlongN / AlongM)
+    RUN(4,   64, 128, 3, 4, 2, 4, false, false, true,  1);
+    RUN(5,   64, 128, 3, 4, 2, 8, true,  false, true,  1);
+    // 6: 128x64x128 s3 TmaScales (75 KiB) — narrow-N prefill (M=256..2048, N=512..2048)
+    RUN(6,  128,  64, 3, 4, 2, 4, true,  false, true,  0);
+    // 7: 64x64x128 s5 TmaScales (85 KiB) — high-CTA small-M*N wave filler
+    RUN(7,   64,  64, 5, 4, 2, 4, false, false, true,  1);
+    // 8: 32x128x128 s4 TmaScales (84 KiB, 4 warps) — wide-N M=17..64 transition
+    RUN(8,   32, 128, 4, 2, 2, 4, false, false, true,  1);
     default: TORCH_CHECK(false, "Unknown pipe_tile configuration");
   }
 #undef RUN

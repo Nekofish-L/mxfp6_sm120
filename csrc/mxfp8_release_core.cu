@@ -44,38 +44,9 @@ int64_t mm_out(at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,at::
   c10::cuda::CUDAGuard guard(a.device());
 #define RUN(ID,SWAP,...) case ID: return launch<ReleaseConfig<__VA_ARGS__>,SWAP>(a,b,sa,sb,out,splits,swizzle,persistent,query,sms,raster)
   switch(tactic) {
-    RUN(0,true,Swapped<128,8,128>);
-    RUN(1,true,Swapped<128,16,128>);
-    RUN(2,true,Swapped<64,16,256,Ping>);
-    RUN(3,true,Swapped<64,32,128,Ping>);
-    RUN(4,true,Swapped<64,32,256,Ping>);
-    RUN(5,true,Swapped<128,32,128>);
-    RUN(6,true,Swapped<128,64,128>);
-    RUN(7,false,Normal<64,64,128>);
-    RUN(8,false,Normal<64,128,128>);
     RUN(9,false,Normal<128,128,128>);
-    RUN(10,false,Normal<128,128,128,Coop>);
-    RUN(11,false,Normal<128,64,128,Coop>);
-    RUN(12,true,Swapped<128,8,128,Coop,StreamK>);
-    RUN(13,true,Swapped<128,16,128,Coop,StreamK>);
-    RUN(14,true,Swapped<128,32,128,Coop,StreamK>);
     RUN(15,false,Normal<128,64,128,Coop,StreamK>);
     RUN(16,false,Normal<128,128,128,Coop,StreamK>);
-    RUN(17,true,Swapped<64,16,128,Ping,Static,cutlass::gemm::collective::StageCount<3>>);
-    RUN(18,true,Swapped<64,16,256,Ping,Static,cutlass::gemm::collective::StageCount<2>>);
-    RUN(19,true,Swapped<64,32,128,Ping,Static,cutlass::gemm::collective::StageCount<3>>);
-    RUN(20,true,Swapped<64,32,256,Ping,Static,cutlass::gemm::collective::StageCount<2>>);
-    RUN(21,true,Swapped<128,8,128,Coop,Static,cutlass::gemm::collective::StageCount<4>>);
-    RUN(22,true,Swapped<128,16,128,Coop,Static,cutlass::gemm::collective::StageCount<4>>);
-    RUN(23,false,Normal<64,64,128,Ping,Static,cutlass::gemm::collective::StageCount<2>>);
-    RUN(24,false,Normal<64,64,128,Ping,Static,cutlass::gemm::collective::StageCount<3>>);
-    RUN(25,false,Normal<64,128,128,Ping,Static,cutlass::gemm::collective::StageCount<2>>);
-    RUN(26,false,Normal<64,128,128,Ping,Static,cutlass::gemm::collective::StageCount<3>>);
-    RUN(27,false,Normal<128,128,128,Ping,Static,cutlass::gemm::collective::StageCount<2>>);
-    RUN(28,false,Normal<128,128,128,Coop,Static,cutlass::gemm::collective::StageCount<2>>);
-    RUN(29,false,Normal<128,64,128,Coop,Static,cutlass::gemm::collective::StageCount<2>>);
-    RUN(31,false,Normal<64,64,256,Ping>);
-    RUN(32,true,Swapped<128,64,128,Coop,Static,cutlass::gemm::collective::StageCount<2>>);
     default: TORCH_CHECK(false,"Unknown MXFP8 tactic ",tactic);
   }
 #undef RUN

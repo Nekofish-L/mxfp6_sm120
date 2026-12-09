@@ -82,8 +82,6 @@ def test_every_tactic_pdl_graph(k):
     a = api.MXFP8Tensor(values, scales, m, k)
 
     for tactic in api.available_configs():
-        if 550 <= tactic < 556 and k not in (2048, 2560):
-            continue  # This family requires one of the two fixed K shapes.
         config = api.W8A8Config(tactic, 2, 1)
         out = torch.empty(m, n, device="cuda", dtype=torch.bfloat16)
         workspace = api.allocate_workspace(a, weight, config=config, out=out)

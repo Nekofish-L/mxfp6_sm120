@@ -38,74 +38,56 @@ def test_public_gemm_and_float_activation(m, n, k, dtype):
 
 
 def test_compiled_policy_matches_source_intervals():
+    import importlib.util
+
     mxfp8.load_library()
     path = ROOT / "python/mxfp6/mxfp8_dispatch.json"
     policy = json.loads(path.read_text())
+    assert policy["version"] == 3
     assert (
         torch.ops.mxfp8_sm120.policy_sha256()
         == hashlib.sha256(path.read_bytes()).hexdigest()
     )
-    # Include both sides of every threshold and unseen combinations of axes.
-    dimensions = {"m": {1, 2049, 8192}, "n": {128, 32768}, "k": {128, 12288}}
-    for v in policy["m_bounds"]:
-        dimensions["m"].update([v, v + 1])
 
-    def visit(c):
-        if isinstance(c, dict):
-            dimensions[c["axis"]].update([c["upper"], c["upper"] + 1])
-            visit(c["le"])
-            visit(c["gt"])
+    spec = importlib.util.spec_from_file_location(
+        "generate_mxfp8_dispatch", ROOT / "scripts/generate_mxfp8_dispatch.py"
+    )
+    gen = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gen)
 
-    for r in policy["regions"]:
-        for axis in ("n", "k"):
-            if axis + "_min" in r:
-                dimensions[axis].update([r[axis + "_min"] - 1, r[axis + "_min"]])
-            if r[axis + "_max"] is not None:
-                dimensions[axis].update([r[axis + "_max"], r[axis + "_max"] + 1])
-        for c in r["configs"]:
-            visit(c)
+    valid_tactics = set(mxfp8.available_configs())
+    policy_tactics = {cfg[0] for cfg in policy["tactics"].values()}
+    assert valid_tactics == policy_tactics
 
-    def expected(m, n, k):
-        for r in policy["regions"]:
-            if (r["n_max"] is None or n <= r["n_max"]) and (
-                r["k_max"] is None or k <= r["k_max"]
-            ) and n >= r.get("n_min", 1) and k >= r.get("k_min", 1):
-                for bound, c in zip(policy["m_bounds"], r["configs"]):
-                    if m <= bound:
-                        while isinstance(c, dict):
-                            c = c[
-                                (
-                                    "le"
-                                    if dict(m=m, n=n, k=k)[c["axis"]] <= c["upper"]
-                                    else "gt"
-                                )
-                            ]
-                        return tuple(c)
-                return (79, 1, 1, 0)
-        if m > 2048:
-            return (79, 1, 1, 0)
-        if k > 3072:
-            return (
-                (
-                    12
-                    if m <= 8
-                    else 13 if m <= 32 else 14 if m <= 64 else 15 if m <= 256 else 16
-                ),
-                (4 if k >= 8192 else 2) if m <= 128 else 1,
-                1,
-                0,
-            )
-        return (
-            0 if m <= 8 else 2 if m <= 16 else 4 if m <= 32 else 7 if m <= 64 else 9,
-            1,
-            1,
-            0,
-        )
+    device_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    sm_variants = (30, 36, 48, 70, 84, 110, 170, 188)
+    ms = (1, 8, 9, 16, 17, 32, 33, 64, 65, 128, 129, 256, 384, 512, 1024, 2048, 4096, 8192, 16384)
+    ns = (128, 512, 1024, 2048, 2560, 5120, 7168, 8192, 10240, 12288, 14336, 18432, 28672)
+    ks = (128, 1024, 2048, 2560, 3584, 4096, 6144, 9216, 17408)
 
-    for m in dimensions["m"]:
-        for n in dimensions["n"]:
-            for k in dimensions["k"]:
-                assert tuple(mxfp8.select_config(m, n, k)) == expected(m, n, k)
+    for sm in sm_variants:
+        for m in ms:
+            for n in ns:
+                for k in ks:
+                    actual = tuple(mxfp8.select_config(m, n, k, sm_count=sm))
+                    expected = gen.evaluate_policy(policy, m, n, k, sm)
+                    assert actual == expected, (sm, m, n, k, actual, expected)
+                    assert actual[0] in policy_tactics
+
+    # Default sm_count=0 must resolve to the active CUDA device's SM count.
+    for m, n, k in [(16, 2048, 2048), (128, 2560, 9216), (512, 12288, 2560), (8192, 18432, 2560)]:
+        assert mxfp8.select_config(m, n, k) == mxfp8.select_config(m, n, k, sm_count=device_sms)
+
+    # Verify SM-count adaptation across SM120 variants:
+    # 1) Deep-K transition Split-K scales down with SM count (4 -> 2 -> 1).
+    c170 = mxfp8.select_config(128, 2560, 9216, sm_count=170)
+    c84 = mxfp8.select_config(128, 2560, 9216, sm_count=84)
+    c48 = mxfp8.select_config(128, 2560, 9216, sm_count=48)
+    assert c170.splits == 4 and c84.splits == 2 and c48.splits == 1
+    # 2) Wave-quantized prefill adapts tile size to SM count (512x12288: 192 CTAs is 1.13 waves
+    #    on 170 SMs -> 128x128 wins, but exact 4.00 waves on 48 SMs -> 128x256 wins).
+    assert mxfp8.select_config(512, 12288, 2560, sm_count=170).config_id == 781
+    assert mxfp8.select_config(512, 12288, 2560, sm_count=48).config_id == 1262
 
 
 def test_native_workspace_lanes_and_backend_isolation():
@@ -113,7 +95,7 @@ def test_native_workspace_lanes_and_backend_isolation():
 import torch,mxfp6
 import mxfp6.mxfp8 as api
 runs=[]
-for m,n,k,t in [(1,128,8704,12),(17,256,4096,13),(96,384,2048,15)]:
+for m,n,k,t in [(1,128,8704,815),(17,256,4096,816),(96,384,2048,916)]:
     a=api.quantize_mxfp8(torch.randn(m,k,device='cuda',dtype=torch.bfloat16))
     b=api.quantize_mxfp8(torch.randn(n,k,device='cuda',dtype=torch.bfloat16))
     config=api.W8A8Config(t,4,1,0)

@@ -33,10 +33,10 @@ def bf16_ba_m16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     return torch.ops.mxfp8_sm120.bf16_ba_m16(x, weight)
 
 
-def select_config(m: int, n: int, k: int) -> W8A8Config:
-    """Inspect the configuration selected by the compiled C++ interval policy."""
+def select_config(m: int, n: int, k: int, *, sm_count: int = 0) -> W8A8Config:
+    """Inspect the configuration selected by the SM-aware compiled C++ policy."""
     load_library()
-    return W8A8Config(*torch.ops.mxfp8_sm120.select_config(m, n, k))
+    return W8A8Config(*torch.ops.mxfp8_sm120.select_config(m, n, k, sm_count))
 
 
 def available_configs(*, stream_k_only=False):

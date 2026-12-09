@@ -84,7 +84,7 @@ def test_partial_tiles_graph(m, n, k, pdl):
     check_partial_tiles_graph(m, n, k, pdl)
 
 
-@pytest.mark.parametrize("tactic", (1249, 1250, 1251, 1252, 1253, 1254))
+@pytest.mark.parametrize("tactic", (1240, 1242, 1246, 1249, 1250, 1251))
 @pytest.mark.parametrize("pdl", [False, True])
 def test_decode_kernel_graph(tactic, pdl):
     check_partial_tiles_graph(49, 384, 640, pdl,

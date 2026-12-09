@@ -35,18 +35,8 @@ int64_t mm_out(at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,at::
   c10::cuda::CUDAGuard guard(a.device());
 #define RUN(ID,SWAP,...) case ID: return mxfp8_common::launch<ReleaseConfig<__VA_ARGS__>,SWAP>(a,b,sa,sb,out,1,1,std::nullopt,false,0)
   switch(config) {
-    RUN(0,false,Normal<128,128,Coop>);
     RUN(1,false,Normal<128,128,Ping>);
-    RUN(2,false,Normal<128,64,Coop>);
-    RUN(3,false,Normal<64,128,Ping>);
     RUN(4,false,Normal<64,64,Ping>);
-    RUN(5,false,Normal<128,128,Coop,cutlass::gemm::collective::StageCount<2>,cutlass::gemm::StaticPersistentScheduler>);
-    RUN(6,false,Normal<128,128,Ping,cutlass::gemm::collective::StageCount<2>,cutlass::gemm::StaticPersistentScheduler>);
-    RUN(7,false,Normal<128,64,Coop,cutlass::gemm::collective::StageCount<2>,cutlass::gemm::StaticPersistentScheduler>);
-    RUN(8,false,Normal<128,128,Coop,void,cutlass::gemm::StaticPersistentScheduler>);
-    RUN(9,false,Normal<128,128,Ping,void,cutlass::gemm::StaticPersistentScheduler>);
-    RUN(10,false,Normal<256,64,Coop>);
-    RUN(11,false,Normal<64,256,Ping>);
     default:TORCH_CHECK(false,"Unknown schedule configuration");
   }
 #undef RUN

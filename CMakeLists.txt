@@ -191,35 +191,11 @@ add_library(mxfp8_torch SHARED
   csrc/mxfp8_dual_extension.cu
   csrc/mxfp8_dual_small.cu
   csrc/mxfp8_dual_pipereg.cu
-  csrc/mxfp8.cu
-  csrc/mxfp8_gemv.cu
-  csrc/mxfp8_wide.cu
-  csrc/mxfp8_direct.cu
-  csrc/mxfp8_extra.cu
-  csrc/mxfp8_dynamic.cu
-  csrc/mxfp8_cute.cu
-  csrc/mxfp8_vector_store.cu
-  csrc/mxfp8_specialized.cu
-  csrc/mxfp8_static_shape.cu
-  csrc/mxfp8_cache_hint.cu
-  csrc/mxfp8_occupancy.cu
-  csrc/mxfp8_tma4.cu
-  csrc/mxfp8_irregular.cu
-  csrc/mxfp8_tma256.cu
-  csrc/mxfp8_eightwarp.cu
   csrc/mxfp8_small_batch.cu
   csrc/mxfp8_pipe_tile.cu
-  csrc/mxfp8_tma_fewwarp.cu
-  csrc/mxfp8_tma_eightwarp.cu
   csrc/mxfp8_release.cu
   csrc/mxfp8_release_normal.cu
   csrc/mxfp8_release_core.cu
-  csrc/mxfp8_register_pipeline8.cu
-  csrc/mxfp8_tma_oddwarp.cu
-  csrc/mxfp8_tma_oddrotate.cu
-  csrc/mxfp8_pair_ldsm.cu
-  csrc/mxfp8_release_direct.cu
-  csrc/mxfp8_tma_scales.cu
 )
 target_include_directories(mxfp8_torch PRIVATE
   "${MXFP8_GENERATED_INCLUDE}"
