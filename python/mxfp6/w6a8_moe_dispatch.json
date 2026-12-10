@@ -24,6 +24,7 @@
     "r_max": 58.0,
     "swapped_deep_k_min": 1024,
     "swapped_max_n": 1024,
+    "swapped_r_max": 26.0,
     "pt32_r_max": 26.0
   },
   "large_batch": {

@@ -69,26 +69,33 @@ static void dispatch_moe_grouped_typed(
           expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
           device_index, use_pdl);
       return;
-    case 4:  // pt_32x128_s3 (GroupSize=4, AlongM=false)
+    case 4:  // pt_32x128_s3 (GroupSize=4, AlongM=false -> N-tiles of same expert consecutive!)
       launch_moe_pt_typed<ElementOut, 32, 128, 3, 2, 4, 4, false, 1>(
           output, activation, activation_scales, weight, weight_scales,
           expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
           device_index, use_pdl);
       return;
-    case 5:  // pt_64x128_s2 (2 CTAs/SM, 48 KiB SMEM, GroupSize=4, AlongM=true)
-      launch_moe_pt_typed<ElementOut, 64, 128, 2, 4, 2, 4, true, 2>(
+    case 5:  // pt_64x128 (2x4 square warp tiles; Stages=4 for deep-K, Stages=2 2 CTAs/SM for short-K)
+      if (k >= 1024) {
+        launch_moe_pt_typed<ElementOut, 64, 128, 4, 2, 4, 1, false, 1>(
+            output, activation, activation_scales, weight, weight_scales,
+            expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
+            device_index, use_pdl);
+      } else {
+        launch_moe_pt_typed<ElementOut, 64, 128, 2, 2, 4, 1, false, 2>(
+            output, activation, activation_scales, weight, weight_scales,
+            expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
+            device_index, use_pdl);
+      }
+      return;
+    case 6:  // pt_128x128_s3 (0 spills, 96 KiB SMEM, 2x4 warps, AlongM=false for A-activation L2 reuse!)
+      launch_moe_pt_typed<ElementOut, 128, 128, 3, 2, 4, 1, false, 1>(
           output, activation, activation_scales, weight, weight_scales,
           expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
           device_index, use_pdl);
       return;
-    case 6:  // pt_128x128_s3 (0 spills, 96 KiB SMEM, GroupSize=4, AlongM=true)
-      launch_moe_pt_typed<ElementOut, 128, 128, 3, 4, 2, 4, true, 1>(
-          output, activation, activation_scales, weight, weight_scales,
-          expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
-          device_index, use_pdl);
-      return;
-    case 7:  // pt_128x256_s2 (0 spills, 96 KiB SMEM, GroupSize=2, AlongM=true)
-      launch_moe_pt_typed<ElementOut, 128, 256, 2, 4, 2, 2, true, 1>(
+    case 7:  // pt_128x256_s2 (0 spills, 96 KiB SMEM, AlongM=false for A-activation L2 reuse!)
+      launch_moe_pt_typed<ElementOut, 128, 256, 2, 4, 2, 1, false, 1>(
           output, activation, activation_scales, weight, weight_scales,
           expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
           device_index, use_pdl);

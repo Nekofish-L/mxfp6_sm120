@@ -2,9 +2,11 @@
 #include <cstdlib>
 #include <cstdint>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include <ATen/ATen.h>
@@ -4488,6 +4490,371 @@ __global__ void histogram_routed_experts_kernel(
 }
 
 template <class Id, bool UsePdl = false>
+__global__ void gather_routed_mxfp8_warp_kernel(
+    uint8_t const* __restrict__ activation,
+    uint8_t const* __restrict__ logical_scales,
+    Id const* __restrict__ topk_ids,
+    int32_t const* __restrict__ expert_map,
+    int32_t* __restrict__ cursors,
+    int64_t const* __restrict__ expert_offsets,
+    int64_t const* __restrict__ scale_offsets,
+    uint8_t* __restrict__ permuted_activation,
+    uint8_t* __restrict__ packed_scales,
+    int32_t* __restrict__ inverse_permutation,
+    int routes,
+    int topk,
+    int k,
+    int expert_map_size,
+    int routed_experts,
+    int shared_rows) {
+  constexpr int kWarpsPerBlock = 4;
+  int const warp_id = static_cast<int>(threadIdx.x >> 5);
+  int const lane = static_cast<int>(threadIdx.x & 31);
+  int const total_rows = routes + shared_rows;
+  int const work = static_cast<int>(blockIdx.x) * kWarpsPerBlock + warp_id;
+
+  if (work < total_rows) {
+    int expert = -1;
+    int destination = 0;
+    int source_row = 0;
+    if (lane == 0) {
+      if (work < routes) {
+        expert = routed_local_expert(
+            topk_ids[work], expert_map, expert_map_size, routed_experts);
+        destination =
+            expert >= 0 ? atomicAdd(cursors + expert, 1) : total_rows;
+        inverse_permutation[work] = destination;
+        source_row = work / topk;
+      } else {
+        expert = routed_experts;
+        source_row = work - routes;
+        destination = static_cast<int>(expert_offsets[expert]) + source_row;
+      }
+    }
+    expert = __shfl_sync(0xffffffffu, expert, 0);
+    destination = __shfl_sync(0xffffffffu, destination, 0);
+    source_row = __shfl_sync(0xffffffffu, source_row, 0);
+
+    if (expert >= 0) {
+      auto const* source_values = reinterpret_cast<uint4 const*>(
+          activation + static_cast<int64_t>(source_row) * k);
+      auto* destination_values = reinterpret_cast<uint4*>(
+          permuted_activation + static_cast<int64_t>(destination) * k);
+      int const vec_count = k >> 4;
+      for (int vector = lane; vector < vec_count; vector += 32) {
+        destination_values[vector] = source_values[vector];
+      }
+
+      int const k_blocks = k / kMxScaleVectorSize;
+      int64_t const local_row = destination - expert_offsets[expert];
+      int64_t const packed_row = scale_offsets[expert] + local_row;
+      auto const* source_scales =
+          logical_scales + static_cast<int64_t>(source_row) * k_blocks;
+      if ((k_blocks & 3) == 0) {
+        int const k_quads = k_blocks >> 2;
+        auto const* source_scales_u32 =
+            reinterpret_cast<uint32_t const*>(source_scales);
+        for (int g = lane; g < k_quads; g += 32) {
+          *reinterpret_cast<uint32_t*>(
+              packed_scales + grouped_scale_offset(packed_row, g << 2, k_blocks)) =
+              source_scales_u32[g];
+        }
+      } else {
+        for (int k_block = lane; k_block < k_blocks; k_block += 32) {
+          packed_scales[grouped_scale_offset(
+              packed_row, k_block, k_blocks)] = source_scales[k_block];
+        }
+      }
+    }
+  }
+  if constexpr (UsePdl) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      cutlass::arch::launch_dependent_grids();
+    }
+  }
+}
+
+struct RouteWorkspaceKey {
+  int device;
+  uintptr_t stream;
+  bool operator==(RouteWorkspaceKey const& o) const {
+    return device == o.device && stream == o.stream;
+  }
+};
+
+struct RouteWorkspaceKeyHash {
+  size_t operator()(RouteWorkspaceKey const& k) const {
+    return std::hash<int>{}(k.device) ^ (std::hash<uintptr_t>{}(k.stream) << 1);
+  }
+};
+
+static int32_t* get_route_block_counts(
+    int device_index, cudaStream_t stream, int64_t needed_ints) {
+  static std::mutex mu;
+  static std::unordered_map<RouteWorkspaceKey, at::Tensor, RouteWorkspaceKeyHash> pool;
+  RouteWorkspaceKey key{device_index, reinterpret_cast<uintptr_t>(stream)};
+  std::lock_guard<std::mutex> lock(mu);
+  auto& buf = pool[key];
+  if (!buf.defined() || buf.numel() < needed_ints) {
+    int64_t const alloc_ints = std::max<int64_t>(needed_ints, 256 * kMaxMoEExperts);
+    auto opts = at::TensorOptions().device(at::kCUDA, device_index).dtype(at::kInt);
+    buf = at::empty({alloc_ints}, opts);
+  }
+  return buf.data_ptr<int32_t>();
+}
+
+template <class Id>
+__global__ void histogram_routed_blocks_kernel(
+    Id const* __restrict__ topk_ids,
+    int32_t const* __restrict__ expert_map,
+    int32_t* __restrict__ block_counts,
+    int routes,
+    int chunk,
+    int expert_map_size,
+    int routed_experts,
+    int total_experts) {
+  __shared__ int32_t local_counts[kMaxMoEExperts];
+  for (int e = threadIdx.x; e < total_experts; e += blockDim.x) {
+    local_counts[e] = 0;
+  }
+  __syncthreads();
+
+  int const r_begin = static_cast<int>(blockIdx.x) * chunk;
+  int const r_end = min(routes, r_begin + chunk);
+  for (int route = r_begin + static_cast<int>(threadIdx.x);
+       route < r_end;
+       route += static_cast<int>(blockDim.x)) {
+    int const expert = routed_local_expert(
+        topk_ids[route], expert_map, expert_map_size, routed_experts);
+    if (expert >= 0) {
+      atomicAdd(local_counts + expert, 1);
+    }
+  }
+  __syncthreads();
+
+  int32_t* dst = block_counts + static_cast<int64_t>(blockIdx.x) * total_experts;
+  for (int e = threadIdx.x; e < total_experts; e += blockDim.x) {
+    dst[e] = local_counts[e];
+  }
+}
+
+__global__ void prefix_routed_blocks_kernel(
+    int32_t* __restrict__ block_counts,
+    int64_t* __restrict__ expert_offsets,
+    int64_t* __restrict__ scale_offsets,
+    int num_blocks,
+    int routed_experts,
+    int total_experts,
+    int shared_rows) {
+  __shared__ int64_t warp_row_prefix[16];
+  __shared__ int64_t warp_scale_row_prefix[16];
+
+  int const thread = static_cast<int>(threadIdx.x);
+  int const lane = thread & 31;
+  int const warp = thread >> 5;
+  int const warp_count = (total_experts + 31) / 32;
+
+  int64_t rows = 0;
+  if (thread < total_experts) {
+    int32_t running = 0;
+    for (int b = 0; b < num_blocks; ++b) {
+      int64_t const idx = static_cast<int64_t>(b) * total_experts + thread;
+      int32_t const c = block_counts[idx];
+      block_counts[idx] = running;
+      running += c;
+    }
+    if (shared_rows > 0 && thread == routed_experts) {
+      rows = shared_rows;
+    } else {
+      rows = running;
+    }
+  }
+
+  int64_t row_prefix = rows;
+  int64_t scale_row_prefix =
+      (rows + kScaleRowsPerAtom - 1) &
+      -static_cast<int64_t>(kScaleRowsPerAtom);
+
+#pragma unroll
+  for (int offset = 1; offset < 32; offset *= 2) {
+    int64_t const row_add =
+        __shfl_up_sync(0xffffffffu, row_prefix, offset);
+    int64_t const scale_row_add =
+        __shfl_up_sync(0xffffffffu, scale_row_prefix, offset);
+    if (lane >= offset) {
+      row_prefix += row_add;
+      scale_row_prefix += scale_row_add;
+    }
+  }
+  if (lane == 31) {
+    warp_row_prefix[warp] = row_prefix;
+    warp_scale_row_prefix[warp] = scale_row_prefix;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    int64_t warp_rows =
+        lane < warp_count ? warp_row_prefix[lane] : 0;
+    int64_t warp_scale_rows =
+        lane < warp_count ? warp_scale_row_prefix[lane] : 0;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset *= 2) {
+      int64_t const row_add =
+          __shfl_up_sync(0xffffffffu, warp_rows, offset);
+      int64_t const scale_row_add =
+          __shfl_up_sync(0xffffffffu, warp_scale_rows, offset);
+      if (lane >= offset) {
+        warp_rows += row_add;
+        warp_scale_rows += scale_row_add;
+      }
+    }
+    if (lane < warp_count) {
+      warp_row_prefix[lane] = warp_rows;
+      warp_scale_row_prefix[lane] = warp_scale_rows;
+    }
+  }
+  __syncthreads();
+
+  if (thread < total_experts) {
+    int64_t const prior_warp_rows =
+        warp == 0 ? 0 : warp_row_prefix[warp - 1];
+    int64_t const prior_warp_scale_rows =
+        warp == 0 ? 0 : warp_scale_row_prefix[warp - 1];
+    int64_t const row_offset =
+        prior_warp_rows + row_prefix - rows;
+    int64_t const padded_rows =
+        (rows + kScaleRowsPerAtom - 1) &
+        -static_cast<int64_t>(kScaleRowsPerAtom);
+    int64_t const scale_row_offset =
+        prior_warp_scale_rows + scale_row_prefix - padded_rows;
+    expert_offsets[thread] = row_offset;
+    scale_offsets[thread] = scale_row_offset;
+    if (thread == total_experts - 1) {
+      expert_offsets[total_experts] =
+          prior_warp_rows + row_prefix;
+      scale_offsets[total_experts] =
+          prior_warp_scale_rows + scale_row_prefix;
+    }
+  }
+}
+
+template <class Id, bool UsePdl = false>
+__global__ void gather_routed_partitioned_kernel(
+    uint8_t const* __restrict__ activation,
+    uint8_t const* __restrict__ logical_scales,
+    Id const* __restrict__ topk_ids,
+    int32_t const* __restrict__ expert_map,
+    int32_t const* __restrict__ block_offsets,
+    int64_t const* __restrict__ expert_offsets,
+    int64_t const* __restrict__ scale_offsets,
+    uint8_t* __restrict__ permuted_activation,
+    uint8_t* __restrict__ packed_scales,
+    int32_t* __restrict__ inverse_permutation,
+    int routes,
+    int chunk,
+    int topk,
+    int k,
+    int expert_map_size,
+    int routed_experts,
+    int total_experts,
+    int shared_rows) {
+  __shared__ int32_t local_cursors[kMaxMoEExperts];
+  __shared__ int64_t smem_expert_offsets[kMaxMoEExperts + 1];
+  __shared__ int64_t smem_scale_offsets[kMaxMoEExperts + 1];
+
+  int32_t const* my_block_off =
+      block_offsets + static_cast<int64_t>(blockIdx.x) * total_experts;
+  for (int e = threadIdx.x; e <= total_experts; e += blockDim.x) {
+    int64_t const eo = expert_offsets[e];
+    smem_expert_offsets[e] = eo;
+    smem_scale_offsets[e] = scale_offsets[e];
+    if (e < total_experts) {
+      local_cursors[e] = static_cast<int32_t>(eo) + my_block_off[e];
+    }
+  }
+  __syncthreads();
+
+  int const warp_id = static_cast<int>(threadIdx.x >> 5);
+  int const lane = static_cast<int>(threadIdx.x & 31);
+  int const num_warps = static_cast<int>(blockDim.x >> 5);
+  int const total_rows = routes + shared_rows;
+  int const vec_count = k >> 4;
+  int const k_blocks = k / kMxScaleVectorSize;
+  int const k_quads = k_blocks >> 2;
+  bool const vec_scales = ((k_blocks & 3) == 0);
+
+  auto copy_row = [&](int expert, int source_row, int destination) {
+    auto const* source_values = reinterpret_cast<uint4 const*>(
+        activation + static_cast<int64_t>(source_row) * k);
+    auto* destination_values = reinterpret_cast<uint4*>(
+        permuted_activation + static_cast<int64_t>(destination) * k);
+    for (int vector = lane; vector < vec_count; vector += 32) {
+      destination_values[vector] = source_values[vector];
+    }
+
+    int64_t const local_row = destination - smem_expert_offsets[expert];
+    int64_t const packed_row = smem_scale_offsets[expert] + local_row;
+    auto const* source_scales =
+        logical_scales + static_cast<int64_t>(source_row) * k_blocks;
+    if (vec_scales) {
+      auto const* source_scales_u32 =
+          reinterpret_cast<uint32_t const*>(source_scales);
+      for (int g = lane; g < k_quads; g += 32) {
+        *reinterpret_cast<uint32_t*>(
+            packed_scales + grouped_scale_offset(packed_row, g << 2, k_blocks)) =
+            source_scales_u32[g];
+      }
+    } else {
+      for (int k_block = lane; k_block < k_blocks; k_block += 32) {
+        packed_scales[grouped_scale_offset(
+            packed_row, k_block, k_blocks)] = source_scales[k_block];
+      }
+    }
+  };
+
+  int const r_begin = static_cast<int>(blockIdx.x) * chunk;
+  int const r_end = min(routes, r_begin + chunk);
+  for (int work = r_begin + warp_id; work < r_end; work += num_warps) {
+    int expert = -1;
+    int destination = 0;
+    int source_row = 0;
+    if (lane == 0) {
+      expert = routed_local_expert(
+          topk_ids[work], expert_map, expert_map_size, routed_experts);
+      destination =
+          expert >= 0 ? atomicAdd(local_cursors + expert, 1) : total_rows;
+      inverse_permutation[work] = destination;
+      source_row = work / topk;
+    }
+    expert = __shfl_sync(0xffffffffu, expert, 0);
+    destination = __shfl_sync(0xffffffffu, destination, 0);
+    source_row = __shfl_sync(0xffffffffu, source_row, 0);
+    if (expert >= 0) {
+      copy_row(expert, source_row, destination);
+    }
+  }
+
+  if (shared_rows > 0) {
+    int const s_chunk = (shared_rows + static_cast<int>(gridDim.x) - 1) /
+        static_cast<int>(gridDim.x);
+    int const s_begin = static_cast<int>(blockIdx.x) * s_chunk;
+    int const s_end = min(shared_rows, s_begin + s_chunk);
+    int const shared_base = static_cast<int>(smem_expert_offsets[routed_experts]);
+    for (int s = s_begin + warp_id; s < s_end; s += num_warps) {
+      copy_row(routed_experts, s, shared_base + s);
+    }
+  }
+
+  if constexpr (UsePdl) {
+    __syncthreads();
+    if (threadIdx.x == 0) {
+      cutlass::arch::launch_dependent_grids();
+    }
+  }
+}
+
+template <class Id, bool UsePdl = false>
 __global__ void gather_routed_mxfp8_kernel(
     uint8_t const* activation,
     uint8_t const* logical_scales,
@@ -4670,76 +5037,166 @@ route_mxfp8_out_cuda(
   C10_CUDA_CHECK(cudaMemsetAsync(
       packed_scales.data_ptr<uint8_t>(), kUe8m0One,
       static_cast<size_t>(packed_scales.numel()), stream.stream()));
-  constexpr int threads = 256;
-  constexpr int routing_threads = 512;
-  if (topk_ids.scalar_type() == at::kInt) {
-    histogram_routed_experts_kernel<int32_t>
-        <<<1, routing_threads, 0, stream.stream()>>>(
-            topk_ids.data_ptr<int32_t>(),
-            expert_map,
-            cursors,
-            expert_offsets.data_ptr<int64_t>(),
-            scale_offsets.data_ptr<int64_t>(),
-            static_cast<int>(routes),
-            expert_map_size,
-            static_cast<int>(routed_experts),
-            static_cast<int>(local_experts),
-            static_cast<int>(shared_rows));
+  bool const use_partitioned = (routes >= 4096);
+  if (use_partitioned) {
+    int const sm_count =
+        at::cuda::getDeviceProperties(device_index)->multiProcessorCount;
+    int const num_blocks = std::max(
+        1, std::min<int>(sm_count, static_cast<int>((routes + 63) / 64)));
+    int const chunk =
+        static_cast<int>((routes + num_blocks - 1) / num_blocks);
+    int32_t* block_counts = get_route_block_counts(
+        device_index, stream.stream(),
+        static_cast<int64_t>(num_blocks) * local_experts);
+    if (topk_ids.scalar_type() == at::kInt) {
+      histogram_routed_blocks_kernel<int32_t>
+          <<<num_blocks, 256, 0, stream.stream()>>>(
+              topk_ids.data_ptr<int32_t>(),
+              expert_map,
+              block_counts,
+              static_cast<int>(routes),
+              chunk,
+              expert_map_size,
+              static_cast<int>(routed_experts),
+              static_cast<int>(local_experts));
+    } else {
+      histogram_routed_blocks_kernel<int64_t>
+          <<<num_blocks, 256, 0, stream.stream()>>>(
+              topk_ids.data_ptr<int64_t>(),
+              expert_map,
+              block_counts,
+              static_cast<int>(routes),
+              chunk,
+              expert_map_size,
+              static_cast<int>(routed_experts),
+              static_cast<int>(local_experts));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    prefix_routed_blocks_kernel<<<1, 512, 0, stream.stream()>>>(
+        block_counts,
+        expert_offsets.data_ptr<int64_t>(),
+        scale_offsets.data_ptr<int64_t>(),
+        num_blocks,
+        static_cast<int>(routed_experts),
+        static_cast<int>(local_experts),
+        static_cast<int>(shared_rows));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (topk_ids.scalar_type() == at::kInt) {
+      gather_routed_partitioned_kernel<int32_t, false>
+          <<<num_blocks, 512, 0, stream.stream()>>>(
+              static_cast<uint8_t const*>(activation.data_ptr()),
+              logical_scales.data_ptr<uint8_t>(),
+              topk_ids.data_ptr<int32_t>(),
+              expert_map,
+              block_counts,
+              expert_offsets.data_ptr<int64_t>(),
+              scale_offsets.data_ptr<int64_t>(),
+              static_cast<uint8_t*>(permuted_activation.data_ptr()),
+              packed_scales.data_ptr<uint8_t>(),
+              inverse_permutation.data_ptr<int32_t>(),
+              static_cast<int>(routes),
+              chunk,
+              static_cast<int>(topk),
+              static_cast<int>(k),
+              expert_map_size,
+              static_cast<int>(routed_experts),
+              static_cast<int>(local_experts),
+              static_cast<int>(shared_rows));
+    } else {
+      gather_routed_partitioned_kernel<int64_t, false>
+          <<<num_blocks, 512, 0, stream.stream()>>>(
+              static_cast<uint8_t const*>(activation.data_ptr()),
+              logical_scales.data_ptr<uint8_t>(),
+              topk_ids.data_ptr<int64_t>(),
+              expert_map,
+              block_counts,
+              expert_offsets.data_ptr<int64_t>(),
+              scale_offsets.data_ptr<int64_t>(),
+              static_cast<uint8_t*>(permuted_activation.data_ptr()),
+              packed_scales.data_ptr<uint8_t>(),
+              inverse_permutation.data_ptr<int32_t>(),
+              static_cast<int>(routes),
+              chunk,
+              static_cast<int>(topk),
+              static_cast<int>(k),
+              expert_map_size,
+              static_cast<int>(routed_experts),
+              static_cast<int>(local_experts),
+              static_cast<int>(shared_rows));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   } else {
-    histogram_routed_experts_kernel<int64_t>
-        <<<1, routing_threads, 0, stream.stream()>>>(
-            topk_ids.data_ptr<int64_t>(),
-            expert_map,
-            cursors,
-            expert_offsets.data_ptr<int64_t>(),
-            scale_offsets.data_ptr<int64_t>(),
-            static_cast<int>(routes),
-            expert_map_size,
-            static_cast<int>(routed_experts),
-            static_cast<int>(local_experts),
-            static_cast<int>(shared_rows));
+    constexpr int routing_threads = 512;
+    if (topk_ids.scalar_type() == at::kInt) {
+      histogram_routed_experts_kernel<int32_t>
+          <<<1, routing_threads, 0, stream.stream()>>>(
+              topk_ids.data_ptr<int32_t>(),
+              expert_map,
+              cursors,
+              expert_offsets.data_ptr<int64_t>(),
+              scale_offsets.data_ptr<int64_t>(),
+              static_cast<int>(routes),
+              expert_map_size,
+              static_cast<int>(routed_experts),
+              static_cast<int>(local_experts),
+              static_cast<int>(shared_rows));
+    } else {
+      histogram_routed_experts_kernel<int64_t>
+          <<<1, routing_threads, 0, stream.stream()>>>(
+              topk_ids.data_ptr<int64_t>(),
+              expert_map,
+              cursors,
+              expert_offsets.data_ptr<int64_t>(),
+              scale_offsets.data_ptr<int64_t>(),
+              static_cast<int>(routes),
+              expert_map_size,
+              static_cast<int>(routed_experts),
+              static_cast<int>(local_experts),
+              static_cast<int>(shared_rows));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    int const warp_blocks = static_cast<int>((total_rows + 3) / 4);
+    if (topk_ids.scalar_type() == at::kInt) {
+      gather_routed_mxfp8_warp_kernel<int32_t, false>
+          <<<warp_blocks, 128, 0, stream.stream()>>>(
+              static_cast<uint8_t const*>(activation.data_ptr()),
+              logical_scales.data_ptr<uint8_t>(),
+              topk_ids.data_ptr<int32_t>(),
+              expert_map,
+              cursors,
+              expert_offsets.data_ptr<int64_t>(),
+              scale_offsets.data_ptr<int64_t>(),
+              static_cast<uint8_t*>(permuted_activation.data_ptr()),
+              packed_scales.data_ptr<uint8_t>(),
+              inverse_permutation.data_ptr<int32_t>(),
+              static_cast<int>(routes),
+              static_cast<int>(topk),
+              static_cast<int>(k),
+              expert_map_size,
+              static_cast<int>(routed_experts),
+              static_cast<int>(shared_rows));
+    } else {
+      gather_routed_mxfp8_warp_kernel<int64_t, false>
+          <<<warp_blocks, 128, 0, stream.stream()>>>(
+              static_cast<uint8_t const*>(activation.data_ptr()),
+              logical_scales.data_ptr<uint8_t>(),
+              topk_ids.data_ptr<int64_t>(),
+              expert_map,
+              cursors,
+              expert_offsets.data_ptr<int64_t>(),
+              scale_offsets.data_ptr<int64_t>(),
+              static_cast<uint8_t*>(permuted_activation.data_ptr()),
+              packed_scales.data_ptr<uint8_t>(),
+              inverse_permutation.data_ptr<int32_t>(),
+              static_cast<int>(routes),
+              static_cast<int>(topk),
+              static_cast<int>(k),
+              expert_map_size,
+              static_cast<int>(routed_experts),
+              static_cast<int>(shared_rows));
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  if (topk_ids.scalar_type() == at::kInt) {
-    gather_routed_mxfp8_kernel<int32_t>
-        <<<static_cast<int>(total_rows), threads, 0, stream.stream()>>>(
-            static_cast<uint8_t const*>(activation.data_ptr()),
-            logical_scales.data_ptr<uint8_t>(),
-            topk_ids.data_ptr<int32_t>(),
-            expert_map,
-            cursors,
-            expert_offsets.data_ptr<int64_t>(),
-            scale_offsets.data_ptr<int64_t>(),
-            static_cast<uint8_t*>(permuted_activation.data_ptr()),
-            packed_scales.data_ptr<uint8_t>(),
-            inverse_permutation.data_ptr<int32_t>(),
-            static_cast<int>(routes),
-            static_cast<int>(topk),
-            static_cast<int>(k),
-            expert_map_size,
-            static_cast<int>(routed_experts),
-            static_cast<int>(shared_rows));
-  } else {
-    gather_routed_mxfp8_kernel<int64_t>
-        <<<static_cast<int>(total_rows), threads, 0, stream.stream()>>>(
-            static_cast<uint8_t const*>(activation.data_ptr()),
-            logical_scales.data_ptr<uint8_t>(),
-            topk_ids.data_ptr<int64_t>(),
-            expert_map,
-            cursors,
-            expert_offsets.data_ptr<int64_t>(),
-            scale_offsets.data_ptr<int64_t>(),
-            static_cast<uint8_t*>(permuted_activation.data_ptr()),
-            packed_scales.data_ptr<uint8_t>(),
-            inverse_permutation.data_ptr<int32_t>(),
-            static_cast<int>(routes),
-            static_cast<int>(topk),
-            static_cast<int>(k),
-            expert_map_size,
-            static_cast<int>(routed_experts),
-            static_cast<int>(shared_rows));
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {
       packed_scales,
       expert_offsets,
@@ -4865,43 +5322,93 @@ void qwen35_route_mxfp8_out_cuda(
 
   auto stream = c10::cuda::getCurrentCUDAStream(
       activation.get_device());
-  histogram_routed_experts_kernel<int32_t>
-      <<<1, 512, 0, stream.stream()>>>(
-          topk_ids.data_ptr<int32_t>(),
-          nullptr,
-          expert_cursors.data_ptr<int32_t>(),
-          expert_offsets.data_ptr<int64_t>(),
-          scale_offsets.data_ptr<int64_t>(),
-          static_cast<int>(routes),
-          0,
-          qwen35_router::kRoutedExperts,
-          static_cast<int>(total_experts),
-          static_cast<int>(shared_rows));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  gather_routed_mxfp8_kernel<int32_t, true>
-      <<<static_cast<int>(total_rows),
-         256,
-         0,
-         stream.stream()>>>(
-          static_cast<uint8_t const*>(
-              activation.data_ptr()),
-          logical_scales.data_ptr<uint8_t>(),
-          topk_ids.data_ptr<int32_t>(),
-          nullptr,
-          expert_cursors.data_ptr<int32_t>(),
-          expert_offsets.data_ptr<int64_t>(),
-          scale_offsets.data_ptr<int64_t>(),
-          static_cast<uint8_t*>(
-              permuted_activation.data_ptr()),
-          packed_scales.data_ptr<uint8_t>(),
-          inverse_permutation.data_ptr<int32_t>(),
-          static_cast<int>(routes),
-          qwen35_router::kTopK,
-          qwen35_router::kHidden,
-          0,
-          qwen35_router::kRoutedExperts,
-          static_cast<int>(shared_rows));
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (routes >= 4096) {
+    int const sm_count = properties.multiProcessorCount;
+    int const num_blocks = std::max(
+        1, std::min<int>(sm_count, static_cast<int>((routes + 63) / 64)));
+    int const chunk =
+        static_cast<int>((routes + num_blocks - 1) / num_blocks);
+    int32_t* block_counts = get_route_block_counts(
+        activation.get_device(), stream.stream(),
+        static_cast<int64_t>(num_blocks) * total_experts);
+    histogram_routed_blocks_kernel<int32_t>
+        <<<num_blocks, 256, 0, stream.stream()>>>(
+            topk_ids.data_ptr<int32_t>(),
+            nullptr,
+            block_counts,
+            static_cast<int>(routes),
+            chunk,
+            0,
+            qwen35_router::kRoutedExperts,
+            static_cast<int>(total_experts));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    prefix_routed_blocks_kernel<<<1, 512, 0, stream.stream()>>>(
+        block_counts,
+        expert_offsets.data_ptr<int64_t>(),
+        scale_offsets.data_ptr<int64_t>(),
+        num_blocks,
+        qwen35_router::kRoutedExperts,
+        static_cast<int>(total_experts),
+        static_cast<int>(shared_rows));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    gather_routed_partitioned_kernel<int32_t, true>
+        <<<num_blocks, 512, 0, stream.stream()>>>(
+            static_cast<uint8_t const*>(activation.data_ptr()),
+            logical_scales.data_ptr<uint8_t>(),
+            topk_ids.data_ptr<int32_t>(),
+            nullptr,
+            block_counts,
+            expert_offsets.data_ptr<int64_t>(),
+            scale_offsets.data_ptr<int64_t>(),
+            static_cast<uint8_t*>(permuted_activation.data_ptr()),
+            packed_scales.data_ptr<uint8_t>(),
+            inverse_permutation.data_ptr<int32_t>(),
+            static_cast<int>(routes),
+            chunk,
+            qwen35_router::kTopK,
+            qwen35_router::kHidden,
+            0,
+            qwen35_router::kRoutedExperts,
+            static_cast<int>(total_experts),
+            static_cast<int>(shared_rows));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  } else {
+    histogram_routed_experts_kernel<int32_t>
+        <<<1, 512, 0, stream.stream()>>>(
+            topk_ids.data_ptr<int32_t>(),
+            nullptr,
+            expert_cursors.data_ptr<int32_t>(),
+            expert_offsets.data_ptr<int64_t>(),
+            scale_offsets.data_ptr<int64_t>(),
+            static_cast<int>(routes),
+            0,
+            qwen35_router::kRoutedExperts,
+            static_cast<int>(total_experts),
+            static_cast<int>(shared_rows));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    int const warp_blocks = static_cast<int>((total_rows + 3) / 4);
+    gather_routed_mxfp8_warp_kernel<int32_t, true>
+        <<<warp_blocks, 128, 0, stream.stream()>>>(
+            static_cast<uint8_t const*>(
+                activation.data_ptr()),
+            logical_scales.data_ptr<uint8_t>(),
+            topk_ids.data_ptr<int32_t>(),
+            nullptr,
+            expert_cursors.data_ptr<int32_t>(),
+            expert_offsets.data_ptr<int64_t>(),
+            scale_offsets.data_ptr<int64_t>(),
+            static_cast<uint8_t*>(
+                permuted_activation.data_ptr()),
+            packed_scales.data_ptr<uint8_t>(),
+            inverse_permutation.data_ptr<int32_t>(),
+            static_cast<int>(routes),
+            qwen35_router::kTopK,
+            qwen35_router::kHidden,
+            0,
+            qwen35_router::kRoutedExperts,
+            static_cast<int>(shared_rows));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  }
 }
 
 __global__ void pack_grouped_scales_kernel(
@@ -9973,6 +10480,7 @@ void qwen35_topk_quant_route_out_cuda(
       "grouped_output, weight, and weight_scales must be provided together");
   std::optional<Qwen35GroupedMetadataStorage> grouped_metadata;
   Qwen35GroupedMetadataDevice grouped_metadata_view{};
+  bool use_tma_fused_grouped = false;
   if (fused_grouped) {
     auto& grouped_output = *grouped_output_arg;
     auto const& weight = *weight_arg;
@@ -10003,16 +10511,21 @@ void qwen35_topk_quant_route_out_cuda(
             grouped_output.size(0) == routes &&
             grouped_output.size(1) == weight.size(1),
         "fused grouped W1 output must be contiguous CUDA bfloat16 [M,N]");
-    grouped_metadata.emplace(
-        qwen35_router::kRoutedExperts, permuted_activation);
-    grouped_metadata_view = grouped_metadata->device_view(
-        permuted_activation,
-        grouped_scales,
-        weight,
-        weight_scales,
-        expert_offsets,
-        scale_offsets,
-        grouped_output);
+    use_tma_fused_grouped = !qwen35_fast_disabled() &&
+        (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(permuted_activation.data_ptr()) & 15) == 0;
+    if (!use_tma_fused_grouped) {
+      grouped_metadata.emplace(
+          qwen35_router::kRoutedExperts, permuted_activation);
+      grouped_metadata_view = grouped_metadata->device_view(
+          permuted_activation,
+          grouped_scales,
+          weight,
+          weight_scales,
+          expert_offsets,
+          scale_offsets,
+          grouped_output);
+    }
   }
 
   cudaDeviceProp const& properties =
@@ -10097,11 +10610,24 @@ void qwen35_topk_quant_route_out_cuda(
       grouped_metadata_view));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (fused_grouped) {
-    launch_qwen35_grouped_from_metadata(
-        *grouped_output_arg,
-        permuted_activation,
-        *grouped_metadata,
-        true);
+    if (use_tma_fused_grouped) {
+      int const cfg_id = mxfp6_w6a8_moe_dispatch::select_moe_config(
+          static_cast<int>(routes), qwen35_router::kRoutedExperts,
+          static_cast<int>(weight_arg->size(1)), qwen35_router::kHidden,
+          properties.multiProcessorCount);
+      mxfp6_w6a8_moe_grouped::launch_moe_grouped(
+          *grouped_output_arg, permuted_activation, grouped_scales,
+          *weight_arg, *weight_scales_arg, expert_offsets, scale_offsets,
+          qwen35_router::kRoutedExperts, static_cast<int>(routes),
+          static_cast<int>(weight_arg->size(1)), qwen35_router::kHidden,
+          hidden.get_device(), /*use_pdl=*/true, cfg_id);
+    } else {
+      launch_qwen35_grouped_from_metadata(
+          *grouped_output_arg,
+          permuted_activation,
+          *grouped_metadata,
+          true);
+    }
   }
 }
 

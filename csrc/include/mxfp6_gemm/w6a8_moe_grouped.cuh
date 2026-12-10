@@ -1074,6 +1074,34 @@ void moe_pt_gemm(
   uint32_t bar_phase = 0;
   int global_stage = 0;
 
+  auto issue_tma_at = [&](int s, int kt, int pm_g, int pn_g, uint64_t hw) {
+    uint8_t* dst = smem + s * StageBytes;
+    mbarrier_expect_tx(&bar[s], TxA + TxB);
+    cute::SM90_TMA_LOAD_3D::copy(&map_a, &bar[s], hint_a, dst, 0, pm_g, kt);
+    cute::SM90_TMA_LOAD_3D::copy(&map_w, &bar[s], hw, dst + StageA, 0, pn_g, kt);
+  };
+
+  // Cross-tile TMA prefetch hides multi-stage cold-start DRAM latency on deep-K
+  // GEMMs (e.g., W1 K=2048) without thrashing L2 or adding per-tile overhead on
+  // short-K 2-stage kernels (e.g., W2 K=256 with 2 CTAs/SM).
+  bool const cross_tile_prefetch = (Stages >= 3) && (num_k_slabs >= Stages);
+  if constexpr (Stages >= 3) {
+    if (cross_tile_prefetch && blockIdx.x < total_tiles && threadIdx.x == 0) {
+      int first_row_tile, first_bn;
+      pt_decode_tile<GroupSize, AlongM>(blockIdx.x, num_row_tiles, tiles_n, first_row_tile, first_bn);
+      const MoeTileEntry first_entry = tile_map[first_row_tile];
+      const int first_pm = first_entry.row_start + first_entry.row_base;
+      const int first_pn = first_entry.expert * n_cols + first_bn * BN;
+      const uint64_t first_hw = (first_entry.rows <= BM)
+          ? uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST)
+          : uint64_t(cute::TMA::CacheHintSm90::EVICT_NORMAL);
+#pragma unroll
+      for (int p = 0; p < Stages - 1; ++p) {
+        issue_tma_at(p, p, first_pm, first_pn, first_hw);
+      }
+    }
+  }
+
   for (int tile_idx = blockIdx.x; tile_idx < total_tiles; tile_idx += gridDim.x) {
     int row_tile_idx, bn_idx;
     pt_decode_tile<GroupSize, AlongM>(tile_idx, num_row_tiles, tiles_n, row_tile_idx, bn_idx);
@@ -1091,19 +1119,31 @@ void moe_pt_gemm(
         ? uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST)
         : uint64_t(cute::TMA::CacheHintSm90::EVICT_NORMAL);
 
-    auto issue_tma = [&](int s, int kt) {
-      uint8_t* dst = smem + s * StageBytes;
-      mbarrier_expect_tx(&bar[s], TxA + TxB);
-      cute::SM90_TMA_LOAD_3D::copy(&map_a, &bar[s], hint_a, dst, 0, pm_global, kt);
-      cute::SM90_TMA_LOAD_3D::copy(&map_w, &bar[s], hint_w, dst + StageA, 0, pn_global, kt);
-    };
+    int next_pm_global = 0;
+    int next_pn_global = 0;
+    uint64_t next_hint_w = 0;
+    bool has_next_tile = false;
+    if constexpr (Stages >= 3) {
+      const int next_tile_idx = tile_idx + gridDim.x;
+      has_next_tile = cross_tile_prefetch && (next_tile_idx < total_tiles);
+      if (has_next_tile && threadIdx.x == 0) {
+        int next_row_tile, next_bn;
+        pt_decode_tile<GroupSize, AlongM>(next_tile_idx, num_row_tiles, tiles_n, next_row_tile, next_bn);
+        const MoeTileEntry next_entry = tile_map[next_row_tile];
+        next_pm_global = next_entry.row_start + next_entry.row_base;
+        next_pn_global = next_entry.expert * n_cols + next_bn * BN;
+        next_hint_w = (next_entry.rows <= BM)
+            ? uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST)
+            : uint64_t(cute::TMA::CacheHintSm90::EVICT_NORMAL);
+      }
+    }
 
-    if (threadIdx.x == 0) {
+    if (!cross_tile_prefetch && threadIdx.x == 0) {
       int ps = global_stage;
 #pragma unroll
       for (int p = 0; p < Stages - 1; ++p) {
         if (p < num_k_slabs) {
-          issue_tma(ps, p);
+          issue_tma_at(ps, p, pm_global, pn_global, hint_w);
           if (++ps == Stages) ps = 0;
         }
       }
@@ -1141,10 +1181,14 @@ void moe_pt_gemm(
       int cur_s = global_stage;
       uint32_t cur_phase = bar_phase;
       int pf_kt = kt + Stages - 1;
-      if (threadIdx.x == 0 && pf_kt < num_k_slabs) {
+      if (threadIdx.x == 0) {
         int pf_s = cur_s + Stages - 1;
         if (pf_s >= Stages) pf_s -= Stages;
-        issue_tma(pf_s, pf_kt);
+        if (pf_kt < num_k_slabs) {
+          issue_tma_at(pf_s, pf_kt, pm_global, pn_global, hint_w);
+        } else if (has_next_tile) {
+          issue_tma_at(pf_s, pf_kt - num_k_slabs, next_pm_global, next_pn_global, next_hint_w);
+        }
       }
 
 #pragma unroll
@@ -1222,10 +1266,11 @@ void moe_pt_gemm(
       __syncthreads();
     }
 
-    constexpr int EpiRows = BM <= 128 ? BM : 128;
+    constexpr int EpiRows = BM <= 64 ? BM : 64;
     constexpr int Stride = BN + 8;
-    static_assert(EpiRows * Stride * 2 <= StageBytes * Stages);
-    ElementOut* epi = reinterpret_cast<ElementOut*>(smem);
+    static_assert(EpiRows * Stride * 2 <= StageBytes);
+    int const epi_stage = (global_stage == 0) ? (Stages - 1) : (global_stage - 1);
+    ElementOut* epi = reinterpret_cast<ElementOut*>(smem + epi_stage * StageBytes);
     constexpr int RowChunks = BM / EpiRows;
 #pragma unroll
     for (int rc = 0; rc < RowChunks; ++rc) {
@@ -1338,12 +1383,16 @@ void launch_moe_sb_typed(
   auto ma = make_moe_tma_map_fp8(
       const_cast<void*>(activation.data_ptr()), total_rows, k, BN, BK);
 
-  int const sms = at::cuda::getDeviceProperties(device_index)->multiProcessorCount;
+  auto const* props = at::cuda::getDeviceProperties(device_index);
+  int const sms = props->multiProcessorCount;
+  int64_t const l2_bytes = static_cast<int64_t>(props->l2CacheSize);
   constexpr int kOcc = (Bytes <= 33 * 1024) ? 3 : ((Bytes <= 48 * 1024) ? 2 : 1);
   int const tiles_w = (n_cols + BM - 1) / BM;
   int const max_tiles = static_cast<int>(std::min<int64_t>(max_row_tiles * tiles_w, 1LL << 30));
   int const grid = std::max(1, std::min(max_tiles, sms * kOcc));
-  bool const stream_out = int64_t(total_rows) * n_cols * 2 > 48LL * 1024 * 1024;
+  // Only bypass L2 on output stores when output exceeds L2 capacity, since the
+  // downstream MoE op (SiLU / reduce) immediately consumes output.
+  bool const stream_out = int64_t(total_rows) * n_cols * 2 > l2_bytes;
 
   err = mxfp_common::launch_dependent_kernel(
       use_pdl, fn, dim3(grid), Warps * 32, Bytes, stream,
@@ -1437,12 +1486,16 @@ void launch_moe_pt_typed(
   auto mw = make_moe_tma_map_fp6(
       const_cast<void*>(weight.data_ptr()), int64_t(num_experts) * n_cols, k, BN, 128);
 
-  int const sms = at::cuda::getDeviceProperties(device_index)->multiProcessorCount;
+  auto const* props = at::cuda::getDeviceProperties(device_index);
+  int const sms = props->multiProcessorCount;
+  int64_t const l2_bytes = static_cast<int64_t>(props->l2CacheSize);
   int const tiles_n = (n_cols + BN - 1) / BN;
   int const max_tiles = static_cast<int>(std::min<int64_t>(max_row_tiles * tiles_n, 1LL << 30));
   int const grid = std::max(1, std::min(max_tiles, sms * MinBlocks));
-  bool const stream_a = int64_t(total_rows) * k > 64LL * 1024 * 1024;
-  bool const stream_out = int64_t(total_rows) * n_cols * 2 > 48LL * 1024 * 1024;
+  bool const stream_a = int64_t(total_rows) * k > l2_bytes;
+  // Only bypass L2 on output stores when output exceeds L2 capacity, since the
+  // downstream MoE op (SiLU / reduce) immediately consumes output.
+  bool const stream_out = int64_t(total_rows) * n_cols * 2 > l2_bytes;
 
   err = mxfp_common::launch_dependent_kernel(
       use_pdl, fn, dim3(grid), WarpM * WarpN * 32, Bytes, stream,

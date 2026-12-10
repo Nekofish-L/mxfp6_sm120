@@ -62,7 +62,7 @@ def evaluate_policy(
     # ---- Regime 2: Mid-Batch Transition ----
     if r_avg <= float(mb["r_max"]):
         if k >= int(mb["swapped_deep_k_min"]) and n <= int(mb["swapped_max_n"]):
-            if r_avg <= 48.0:
+            if r_avg <= float(mb["swapped_r_max"]):
                 return int(c["sb_128x32_k128"])
             return int(c["pt_64x128_s2"])
         if r_avg <= float(mb["pt32_r_max"]):
@@ -188,7 +188,7 @@ inline int select_moe_config(
   // Regime 2: Mid-Batch Transition
   if (r_avg <= {float(mb["r_max"]):.6f}) {{
     if (k >= {int(mb["swapped_deep_k_min"])} && n <= {int(mb["swapped_max_n"])}) {{
-      if (r_avg <= 48.0) {{
+      if (r_avg <= {float(mb["swapped_r_max"]):.6f}) {{
         return kCfgSb128x32K128;
       }}
       return kCfgPt64x128S2;
