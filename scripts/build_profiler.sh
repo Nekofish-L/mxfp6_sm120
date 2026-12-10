@@ -2,22 +2,13 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-MODE="${1:-w6a6}"
+if [[ $# -gt 1 || "${1:-w6a8}" != w6a8 ]]; then
+  echo "usage: $0 [w6a8]" >&2
+  exit 2
+fi
 
-case "${MODE}" in
-  w6a6)
-    BUILD_DIR="${ROOT}/build_profiler"
-    KERNELS="cutlass3x_sm120_bstensorop_gemm_ue8m0xe3m2_ue8m0xe3m2_f32_void_f16_*"
-    ;;
-  w6a8)
-    BUILD_DIR="${ROOT}/build_profiler_a8b6"
-    KERNELS="cutlass3x_sm120_bstensorop_gemm_ue8m0xe4m3_ue8m0xe3m2_f32_void_f16_*"
-    ;;
-  *)
-    echo "usage: $0 [w6a6|w6a8]" >&2
-    exit 2
-    ;;
-esac
+BUILD_DIR="${ROOT}/build_profiler_a8b6"
+KERNELS="cutlass3x_sm120_bstensorop_gemm_ue8m0xe4m3_ue8m0xe3m2_f32_void_f16_*"
 
 "${ROOT}/scripts/apply_cutlass_patches.sh"
 cmake -S "${ROOT}/third_party/cutlass" -B "${BUILD_DIR}" -G Ninja \

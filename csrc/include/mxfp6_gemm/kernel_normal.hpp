@@ -6,8 +6,8 @@ namespace mxfp6_gemm::normal {
 
 template <class TileM_, class TileN_, class TileK_, class MainloopSchedule_,
           class TileScheduler_ = void, class StageCount_ = void,
-          class ElementPairA_ = mxfp6_gemm::ElementPairA,
-          class ElementPairB_ = mxfp6_gemm::ElementPairB,
+          class ElementPairA_ = mxfp6_gemm::ElementPairA8,
+          class ElementPairB_ = mxfp6_gemm::ElementPairW6,
           class ElementD_ = cutlass::half_t>
 struct KernelConfig {
   using ElementPairA = ElementPairA_;
@@ -91,65 +91,22 @@ struct KernelConfig {
       ElementPairA_, ElementPairB_, NewElementD>;
 };
 
-using Kernel64x16x256Pingpong = KernelConfig<
-    cute::_64, cute::_16, cute::_256,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120>;
-using Kernel64x32x128Stage3Pingpong = KernelConfig<
-    cute::_64, cute::_32, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    void, cutlass::gemm::collective::StageCount<3>>;
-using Kernel64x64x128Stage2Pingpong = KernelConfig<
-    cute::_64, cute::_64, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    void, cutlass::gemm::collective::StageCount<2>>;
-using Kernel64x64x128Stage4Pingpong = KernelConfig<
-    cute::_64, cute::_64, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    void, cutlass::gemm::collective::StageCount<4>>;
-using Kernel128x128x128Pingpong = KernelConfig<
-    cute::_128, cute::_128, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120>;
-using Kernel128x16x128Stage3StreamK = KernelConfig<
-    cute::_128, cute::_16, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::gemm::StreamKScheduler,
-    cutlass::gemm::collective::StageCount<3>>;
-using Kernel128x32x128StreamK = KernelConfig<
-    cute::_128, cute::_32, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::gemm::StreamKScheduler>;
-using Kernel128x64x128StreamK = KernelConfig<
-    cute::_128, cute::_64, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::gemm::StreamKScheduler>;
-using Kernel128x128x128StreamK = KernelConfig<
-    cute::_128, cute::_128, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::gemm::StreamKScheduler>;
-
-// Exact target-shape winners retained alongside the general portfolio.
-using TargetKernel64x64x128Pingpong = KernelConfig<
-    cute::_64, cute::_64, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120>;
-
 // Mixed W6A8 path: packed E3M2 persistent weights with E4M3 activations.
 // Pruned to the 3 non-dominated normal-orientation kernels (+ StaticCooperative
 // retained for qwen4_gr.cu).
-using ElementPairA8 = cutlass::mx_float8_t<cutlass::float_e4m3_t>;
 using KernelW6A8_128x128x128Pingpong = KernelConfig<
     cute::_128, cute::_128, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    void, void, ElementPairA8>;
+    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120>;
 using KernelW6A8_128x128x128StaticCooperative = KernelConfig<
     cute::_128, cute::_128, cute::_128,
     cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::gemm::StaticPersistentScheduler, void, ElementPairA8>;
+    cutlass::gemm::StaticPersistentScheduler>;
 using KernelW6A8_128x64x128StreamK = KernelConfig<
     cute::_128, cute::_64, cute::_128,
     cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::gemm::StreamKScheduler, void, ElementPairA8>;
+    cutlass::gemm::StreamKScheduler>;
 using KernelW6A8_128x128x128StreamK = KernelConfig<
     cute::_128, cute::_128, cute::_128,
     cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::gemm::StreamKScheduler, void, ElementPairA8>;
+    cutlass::gemm::StreamKScheduler>;
 }  // namespace mxfp6_gemm::normal

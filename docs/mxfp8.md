@@ -144,7 +144,7 @@ qa = mxfp8.quantize_mxfp8(x)
 y8 = mxfp8.gemm(qa, w8)
 ```
 
-Both modules expose `gemm`, `gemm_from_float`, `gemm_packed`, `warmup`,
+Both modules expose `gemm`, `gemm_from_float`, `warmup`,
 `load_library` and the same workspace planning functions. The quantized
 entrypoints are `gemm_w6a8` and `gemm_w8a8`. MXFP8 currently supports
 `alpha=1` and BF16 output only; other values raise an error. MXFP6 retains
@@ -231,7 +231,7 @@ error. The old `gemm_mxfp8`, `prepare_mxfp8` and raw `mm` APIs were removed.
 
 ```bash
 bash scripts/apply_cutlass_patches.sh --runtime-only
-cmake -S . -B build -DMXFP6_BUILD_STANDALONE=OFF -DBUILD_TESTING=OFF
+cmake -S . -B build -DBUILD_TESTING=OFF
 cmake --build build --target mxfp6_torch mxfp8_torch -j3
 ```
 

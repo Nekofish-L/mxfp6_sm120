@@ -2,8 +2,6 @@ cmake_minimum_required(VERSION 3.24)
 
 project(mxfp6_sm120_cutlass LANGUAGES CXX CUDA)
 
-option(MXFP6_BUILD_STANDALONE "Build the standalone benchmark executable" ON)
-
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 20)
@@ -78,39 +76,6 @@ execute_process(
   COMMAND_ERROR_IS_FATAL ANY
 )
 
-if(MXFP6_BUILD_STANDALONE)
-  add_executable(mxfp6_gemm
-    csrc/mxfp6_gemm.cu
-  )
-
-  target_include_directories(mxfp6_gemm PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/csrc/include"
-    "${CUTLASS_DIR}/include"
-    "${CUTLASS_DIR}/tools/util/include"
-    "${CUTLASS_DIR}/examples/common"
-  )
-
-  # CMake's numeric CUDA_ARCHITECTURES property cannot express the architecture-
-  # accelerated `a` target. Block-scaled MMA requires sm_120a, not sm_120f.
-  target_compile_options(mxfp6_gemm PRIVATE
-    $<$<COMPILE_LANGUAGE:CUDA>:
-      -arch=sm_120a
-      --expt-relaxed-constexpr
-      -O3
-      -Xcompiler=-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.
-      -Xcompiler=-fmacro-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.
-      -Xcudafe=--diag_suppress=20012
-      -Xcudafe=--diag_suppress=20013
-      -Xcudafe=--diag_suppress=20015
-    >
-  )
-
-  set_target_properties(mxfp6_gemm PROPERTIES
-    CUDA_ARCHITECTURES OFF
-    CUDA_SEPARABLE_COMPILATION OFF
-  )
-endif()
-
 # Generated SM-aware W6A8 static dispatch headers (dense + MoE grouped).
 set(MXFP6_GENERATED_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 set(MXFP6_W6A8_POLICY_HEADER "${MXFP6_GENERATED_INCLUDE}/mxfp6_gemm/w6a8_dispatch_policy.hpp")
@@ -184,11 +149,7 @@ install(TARGETS mxfp6_torch
 )
 
 include(CTest)
-if(BUILD_TESTING AND MXFP6_BUILD_STANDALONE)
-  add_test(NAME mxfp6_gemm_128
-    COMMAND mxfp6_gemm --m=128 --n=128 --k=128 --iterations=0)
-  add_test(NAME mxfp6_gemm_m32
-    COMMAND mxfp6_gemm --m=32 --n=128 --k=128 --iterations=0)
+if(BUILD_TESTING)
   add_test(NAME mxfp6_torch_python
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/benchmark.py"
             --library=$<TARGET_FILE:mxfp6_torch>

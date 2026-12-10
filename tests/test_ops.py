@@ -1845,6 +1845,15 @@ def test_warmup_api(mxfp6) -> None:
     print("PASS public FP16/BF16 W6A8 warmup API and validation")
 
 
+def pack_w6a8_problem(mxfp6, a_codes, b_codes, sfa, sfb):
+    m, k = a_codes.shape
+    a6 = mxfp6.pack_operand(a_codes, sfa)
+    a8 = mxfp6.MXFP8Tensor(
+        torch.ops.mxfp6.expand_fp6_to_fp8(a6.values, m, k), a6.scales, m, k
+    )
+    return a8, mxfp6.pack_operand(b_codes, sfb)
+
+
 def test_random_scale_gemm(mxfp6) -> None:
     shapes = (
         (1, 8, 128),
@@ -1865,8 +1874,7 @@ def test_random_scale_gemm(mxfp6) -> None:
     )
     for m, n, k in shapes:
         a_codes, b_codes, sfa, sfb = make_problem(m, n, k, 1000 + m)
-        a = mxfp6.pack_operand(a_codes, sfa)
-        b = mxfp6.pack_operand(b_codes, sfb)
+        a, b = pack_w6a8_problem(mxfp6, a_codes, b_codes, sfa, sfb)
         actual = mxfp6.gemm(a, b)
         reference = reference_gemm(a_codes, b_codes, sfa, sfb)
         torch.testing.assert_close(actual, reference, rtol=2e-3, atol=0.25)
@@ -1878,19 +1886,17 @@ def test_random_scale_gemm(mxfp6) -> None:
         print(f"PASS random-scale GEMM {m}x{n}x{k}: max_abs={max_abs:g}")
 
 
-def test_large_m_mixed_gemm(mxfp6) -> None:
+def test_large_m_w6a8_gemm(mxfp6) -> None:
     """Exercise the profiler-selected E4M3-by-E3M2 large-M dispatch."""
     m, n, k = 2048, 5120, 3072
     a_codes, b_codes, sfa, sfb = make_problem(m, n, k, 1208)
-    a = mxfp6.pack_operand(a_codes, sfa)
-    b = mxfp6.pack_operand(b_codes, sfb)
-    assert a.values.numel() == m * k * 6 // 8
+    a, b = pack_w6a8_problem(mxfp6, a_codes, b_codes, sfa, sfb)
     assert b.values.numel() == n * k * 6 // 8
     actual = mxfp6.gemm(a, b)
     reference = reference_gemm(a_codes, b_codes, sfa, sfb)
     torch.testing.assert_close(actual, reference, rtol=2e-3, atol=0.25)
     max_abs = (actual - reference).abs().max().item()
-    print(f"PASS packed-W6 large-M mixed GEMM {m}x{n}x{k}: max_abs={max_abs:g}")
+    print(f"PASS large-M W6A8 GEMM {m}x{n}x{k}: max_abs={max_abs:g}")
 
 
 def test_eager_prefill_static_heuristics(mxfp6) -> None:
@@ -1906,8 +1912,7 @@ def test_eager_prefill_static_heuristics(mxfp6) -> None:
             a_codes, b_codes, sfa, sfb = make_problem(
                 m, n, k, 1210 + index
             )
-            a = mxfp6.pack_operand(a_codes, sfa)
-            b = mxfp6.pack_operand(b_codes, sfb)
+            a, b = pack_w6a8_problem(mxfp6, a_codes, b_codes, sfa, sfb)
             actual = mxfp6.gemm(a, b)
             reference = reference_gemm(a_codes, b_codes, sfa, sfb)
             torch.testing.assert_close(actual, reference, rtol=2e-3, atol=0.25)
@@ -1937,23 +1942,16 @@ def test_small_w6a8_dispatch(mxfp6) -> None:
     for index, (m, n, k) in enumerate(shapes):
         assert mxfp6.is_tuned_shape(m, n, k)
         a_codes, b_codes, sfa, sfb = make_problem(m, n, k, 1800 + index)
-        a6 = mxfp6.pack_operand(a_codes, sfa)
-        b = mxfp6.pack_operand(b_codes, sfb)
-        a8 = mxfp6.MXFP8Tensor(
-            torch.ops.mxfp6.expand_fp6_to_fp8(a6.values, m, k),
-            a6.scales,
-            m,
-            k,
-        )
-        actual = mxfp6.gemm_w6a8(a8, b)
-        expected = mxfp6.gemm(a6, b)
+        a, b = pack_w6a8_problem(mxfp6, a_codes, b_codes, sfa, sfb)
+        actual = mxfp6.gemm_w6a8(a, b)
+        expected = reference_gemm(a_codes, b_codes, sfa, sfb)
         torch.testing.assert_close(actual, expected, rtol=2e-3, atol=0.25)
         max_abs = (actual - expected).abs().max().item()
         print(f"PASS small W6A8 dispatch {m}x{n}x{k}: max_abs={max_abs:g}")
 
 
 def test_tuned_transition_gemm(mxfp6) -> None:
-    """Exercise native and mixed exact dispatch around batch transitions."""
+    """Exercise W6A8 exact dispatch around batch transitions."""
     shapes = (
         (32, 8192, 5120),
         (40, 5120, 3072),
@@ -1966,10 +1964,8 @@ def test_tuned_transition_gemm(mxfp6) -> None:
     for index, (m, n, k) in enumerate(shapes):
         assert mxfp6.is_tuned_shape(m, n, k)
         a_codes, b_codes, sfa, sfb = make_problem(m, n, k, 3200 + index)
-        actual = mxfp6.gemm(
-            mxfp6.pack_operand(a_codes, sfa),
-            mxfp6.pack_operand(b_codes, sfb),
-        )
+        a, b = pack_w6a8_problem(mxfp6, a_codes, b_codes, sfa, sfb)
+        actual = mxfp6.gemm(a, b)
         reference = reference_gemm(a_codes, b_codes, sfa, sfb)
         torch.testing.assert_close(actual, reference, rtol=2e-3, atol=0.25)
         max_abs = (actual - reference).abs().max().item()
@@ -1981,7 +1977,8 @@ def test_nondefault_stream(mxfp6) -> None:
     a_codes, b_codes, sfa, sfb = make_problem(m, n, k, 2026)
     stream = torch.cuda.Stream()
     with torch.cuda.stream(stream):
-        actual = mxfp6.gemm_from_codes(a_codes, b_codes, sfa, sfb)
+        a, b = pack_w6a8_problem(mxfp6, a_codes, b_codes, sfa, sfb)
+        actual = mxfp6.gemm(a, b)
     stream.synchronize()
     reference = reference_gemm(a_codes, b_codes, sfa, sfb)
     torch.testing.assert_close(actual, reference, rtol=2e-3, atol=0.25)
@@ -2026,22 +2023,12 @@ def test_persistent_workspace(mxfp6) -> None:
         1.0,
         torch.bfloat16,
     )
-    split_k_arguments = (
-        a6.values,
-        b.values,
-        a6.scales,
-        b.scales,
-        m,
-        n,
-        k,
-        1.0,
-        torch.float16,
-    )
+    alternate_arguments = (*arguments[:-1], 17, 1, 0, torch.float16)
 
     if not mxfp6.is_stream_k_enabled():
         mxfp6.begin_workspace_planning()
         actual = torch.ops.mxfp6.gemm_w6a8(*arguments)
-        split_k_actual = torch.ops.mxfp6.gemm(*split_k_arguments)
+        alternate_actual = torch.ops.mxfp6.gemm_w6a8_config(*alternate_arguments)
         torch.cuda.synchronize()
         planning_stats = mxfp6.workspace_stats()
         assert planning_stats["layouts"] == 0
@@ -2052,7 +2039,7 @@ def test_persistent_workspace(mxfp6) -> None:
         expected = reference_gemm(a_codes, b_codes, sfa, sfb, torch.bfloat16)
         torch.testing.assert_close(actual, expected, rtol=2e-3, atol=0.5)
         torch.testing.assert_close(
-            split_k_actual,
+            alternate_actual,
             reference_gemm(a_codes, b_codes, sfa, sfb),
             rtol=2e-3,
             atol=0.5,
@@ -2067,7 +2054,7 @@ def test_persistent_workspace(mxfp6) -> None:
     torch.ops.mxfp6._set_workspace_collection(a8, previous_collection)
     assert mxfp6.workspace_stats()["layouts"] == 0
     reference = torch.ops.mxfp6.gemm_w6a8(*arguments)
-    split_k_reference = torch.ops.mxfp6.gemm(*split_k_arguments)
+    alternate_reference = torch.ops.mxfp6.gemm_w6a8_config(*alternate_arguments)
     torch.cuda.synchronize()
     planning_stats = mxfp6.workspace_stats()
     assert planning_stats["layouts"] >= 1
@@ -2082,10 +2069,10 @@ def test_persistent_workspace(mxfp6) -> None:
     capture_stream.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(capture_stream):
         eager = torch.ops.mxfp6.gemm_w6a8(*arguments)
-        split_k_eager = torch.ops.mxfp6.gemm(*split_k_arguments)
+        alternate_eager = torch.ops.mxfp6.gemm_w6a8_config(*alternate_arguments)
     capture_stream.synchronize()
     torch.testing.assert_close(eager, reference, rtol=0, atol=0)
-    torch.testing.assert_close(split_k_eager, split_k_reference, rtol=0, atol=0)
+    torch.testing.assert_close(alternate_eager, alternate_reference, rtol=0, atol=0)
     assert mxfp6.workspace_stats()["lanes"] == 2
 
     graph = torch.cuda.CUDAGraph()
@@ -2096,7 +2083,7 @@ def test_persistent_workspace(mxfp6) -> None:
         raise ValueError("MXFP6_PERSISTENT_STRESS_ITERATIONS must be positive")
     for _ in range(stress_iterations):
         graph.replay()
-        torch.ops.mxfp6.gemm(*split_k_arguments)
+        torch.ops.mxfp6.gemm_w6a8_config(*alternate_arguments)
     torch.cuda.synchronize()
 
     torch.testing.assert_close(captured, reference, rtol=0, atol=0)
@@ -2142,7 +2129,7 @@ def main() -> None:
     test_random_scale_gemm(mxfp6)
     test_small_w6a8_dispatch(mxfp6)
     test_tuned_transition_gemm(mxfp6)
-    test_large_m_mixed_gemm(mxfp6)
+    test_large_m_w6a8_gemm(mxfp6)
     test_eager_prefill_static_heuristics(mxfp6)
     test_nondefault_stream(mxfp6)
     test_float_nondefault_stream(mxfp6)

@@ -1211,19 +1211,19 @@ using DownSwappedSK128x32 = mxfp6_gemm::swapped::KernelConfig<
     cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
     cutlass::epilogue::collective::EpilogueTileAuto,
     cutlass::gemm::StreamKScheduler, void,
-    mxfp6_gemm::ElementPairB, mxfp6_gemm::swapped::ElementPairB8, cutlass::bfloat16_t>;
+    mxfp6_gemm::ElementPairW6, mxfp6_gemm::ElementPairA8, cutlass::bfloat16_t>;
 using DownSwappedSK128x64 = mxfp6_gemm::swapped::KernelConfig<
     cute::_128, cute::_64, cute::_128,
     cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
     cutlass::epilogue::collective::EpilogueTileAuto,
     cutlass::gemm::StreamKScheduler, void,
-    mxfp6_gemm::ElementPairB, mxfp6_gemm::swapped::ElementPairB8, cutlass::bfloat16_t>;
+    mxfp6_gemm::ElementPairW6, mxfp6_gemm::ElementPairA8, cutlass::bfloat16_t>;
 using UpSwappedCoop128x64 = mxfp6_gemm::swapped::KernelConfig<
     cute::_128, cute::_64, cute::_128,
     cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
     cutlass::epilogue::collective::EpilogueTileAuto,
     cutlass::gemm::StaticPersistentScheduler, void,
-    mxfp6_gemm::ElementPairB, mxfp6_gemm::swapped::ElementPairB8, cutlass::bfloat16_t>;
+    mxfp6_gemm::ElementPairW6, mxfp6_gemm::ElementPairA8, cutlass::bfloat16_t>;
 using UpNormalCoop128x128 =
     mxfp6_gemm::normal::KernelW6A8_128x128x128StaticCooperative::RebindOutput<cutlass::bfloat16_t>;
 

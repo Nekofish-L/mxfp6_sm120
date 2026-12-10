@@ -13,8 +13,8 @@ outputs are written directly by the epilogue.
 
 The 16-to-8 activation mapping removes repeated activation-side six-bit
 unpacking from the MMA mainloop while preserving the six-bit storage and
-bandwidth advantage of persistent weights. A packed-MXFP6 activation
-compatibility API remains available for existing callers.
+bandwidth advantage of persistent weights. The GEMM API also accepts
+prequantized MXFP8 activations.
 
 ## Supported shapes
 

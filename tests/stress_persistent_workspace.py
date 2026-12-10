@@ -109,21 +109,7 @@ def main() -> None:
                 out_dtype,
             )
 
-        def run_split_k(a6=a6, m=m, out_dtype=out_dtype):
-            return torch.ops.mxfp6.gemm(
-                a6.values,
-                weight.values,
-                a6.scales,
-                weight.scales,
-                m,
-                n,
-                k,
-                1.0,
-                out_dtype,
-            )
-
-        problems[(m, "stream_k")] = run_w6a8
-        problems[(m, "split_k")] = run_split_k
+        problems[m] = run_w6a8
 
     references = {key: run() for key, run in problems.items()}
     torch.cuda.synchronize()
@@ -149,9 +135,8 @@ def main() -> None:
 
     stream_a = torch.cuda.Stream()
     stream_b = torch.cuda.Stream()
-    # Exercise two persistent lanes concurrently. Split-K is already mixed
-    # into the randomized loop above as a control for workspace isolation.
-    concurrent_keys = ((1, "stream_k"), (128, "stream_k"))
+    # Exercise two Stream-K layouts concurrently on separate persistent lanes.
+    concurrent_keys = (1, 128)
     with torch.cuda.stream(stream_a):
         output_a = problems[concurrent_keys[0]]()
     with torch.cuda.stream(stream_b):

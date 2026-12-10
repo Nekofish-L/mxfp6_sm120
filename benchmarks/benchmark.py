@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Correctness and performance benchmark for torch.ops.mxfp6.gemm."""
+"""Correctness and performance benchmark for native W6A8 GEMM."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import math
 import os
 from pathlib import Path
 import sys
-from typing import Callable, Iterable
+from typing import Callable
 
 import torch
 
@@ -52,9 +52,7 @@ def decode_e3m2(codes: torch.Tensor) -> torch.Tensor:
     return torch.where((raw & 0x20) != 0, -value, value)
 
 
-def make_inputs(
-    m: int, n: int, k: int, seed: int
-) -> tuple[torch.Tensor, ...]:
+def make_inputs(mxfp6, m: int, n: int, k: int, seed: int, dtype: torch.dtype):
     if m <= 0 or n <= 0 or n % 8 or k <= 0 or k % 128:
         raise ValueError(
             "M must be positive, N a multiple of 8, and K a multiple of 128"
@@ -67,60 +65,9 @@ def make_inputs(
     a_codes |= torch.randint(0, 2, (m, k), generator=generator, dtype=torch.uint8) << 5
     b_codes |= torch.randint(0, 2, (n, k), generator=generator, dtype=torch.uint8) << 5
 
-    # Pack both logical [M,K] / [N,K] arrays in their displayed order. The
-    # CUTLASS B stride makes the second buffer the transposed GEMM operand.
-    # Exercise the production CUDA conversion path. Conversion remains outside
-    # the timed GEMM region, as it would for prepacked model weights.
-    a = torch.ops.mxfp6.pack_fp6(a_codes.cuda())
-    b = torch.ops.mxfp6.pack_fp6(b_codes.cuda())
-    sfa_logical = torch.full(
-        (m, k // 32),
-        0x7F,
-        dtype=torch.uint8,
-        device="cuda",
-    )
-    sfb_logical = torch.full(
-        (n, k // 32),
-        0x7F,
-        dtype=torch.uint8,
-        device="cuda",
-    )
-    sfa = torch.ops.mxfp6.pack_scales(sfa_logical, m, k)
-    sfb = torch.ops.mxfp6.pack_scales(sfb_logical, n, k)
-    return (
-        a,
-        b,
-        sfa,
-        sfb,
-        a_codes,
-        b_codes,
-        sfa_logical,
-        sfb_logical,
-    )
-
-
-def check_correctness(
-    tensors: tuple[torch.Tensor, ...],
-    m: int,
-    n: int,
-    k: int,
-    out_dtype: torch.dtype,
-) -> tuple[float, float]:
-    a, b, sfa, sfb, a_codes, b_codes, *_ = tensors
-    actual = torch.ops.mxfp6.gemm(
-        a, b, sfa, sfb, m, n, k, 1.0, out_dtype
-    )
-    a_ref = decode_e3m2(a_codes).cuda()
-    b_ref = decode_e3m2(b_codes).cuda()
-    reference = (a_ref @ b_ref.t()).to(out_dtype)
-    torch.cuda.synchronize()
-
-    error = (actual.float() - reference.float()).abs()
-    max_abs = error.max().item()
-    denominator = actual.double().square().sum() + reference.double().square().sum()
-    relative_diff = (1.0 - 2.0 * (actual.double() * reference.double()).sum() / denominator).item()
-    torch.testing.assert_close(actual, reference, rtol=2e-3, atol=0.25)
-    return max_abs, relative_diff
+    source = decode_e3m2(a_codes).to(device="cuda", dtype=dtype)
+    sfb = torch.full((n, k // 32), 0x7F, dtype=torch.uint8, device="cuda")
+    return source, mxfp6.pack_operand(b_codes.cuda(), sfb)
 
 
 def check_float_correctness(
@@ -161,7 +108,6 @@ def benchmark_operation(
     warmup: int,
     iterations: int,
     flush_l2_mb: int,
-    conversion_filter: Callable[[str], bool] | None = None,
 ) -> Timing:
     """Measure selected CUDA kernels without using host-side elapsed time."""
     for _ in range(warmup):
@@ -193,42 +139,7 @@ def benchmark_operation(
             f"expected at least {iterations} main kernels, profiler found "
             f"{len(kernel_times)}"
         )
-    conversion_us = 0.0
-    if conversion_filter is not None:
-        conversion_us = sum(
-            event.self_device_time_total
-            for event in profiler.events()
-            if event.device_type.name == "CUDA"
-            and conversion_filter(event.name.lower())
-        ) / iterations
-    return Timing(
-        kernel_us=sum(kernel_times) / iterations,
-        conversion_us=conversion_us,
-    )
-
-
-def benchmark(
-    args: Iterable[torch.Tensor],
-    m: int,
-    n: int,
-    k: int,
-    warmup: int,
-    iterations: int,
-    flush_l2_mb: int,
-    out_dtype: torch.dtype,
-) -> Timing:
-    a, b, sfa, sfb = tuple(args)[:4]
-    run = lambda: torch.ops.mxfp6.gemm(
-        a, b, sfa, sfb, m, n, k, 1.0, out_dtype
-    )
-    return benchmark_operation(
-        run,
-        lambda name: "cutlass" in name,
-        warmup,
-        iterations,
-        flush_l2_mb,
-        lambda name: "expand_fp6_to_fp8_vector_kernel" in name,
-    )
+    return Timing(kernel_us=sum(kernel_times) / iterations)
 
 
 def benchmark_float(
@@ -260,7 +171,10 @@ def benchmark_float(
     )
     direct = benchmark_operation(
         direct_run,
-        lambda name: "cutlass" in name,
+        lambda name: any(
+            marker in name
+            for marker in ("cutlass", "mxfp6_w6a8_small_batch", "mxfp6_w6a8_pipe_tile")
+        ),
         warmup,
         iterations,
         flush_l2_mb,
@@ -340,10 +254,9 @@ def benchmark_fp8(
 
 
 def benchmark_torch_scaled_mm(
-    tensors: tuple[torch.Tensor, ...],
-    m: int,
-    n: int,
-    k: int,
+    mxfp6,
+    source: torch.Tensor,
+    weight,
     iterations: int,
     warmup: int,
     flush_l2_mb: int,
@@ -352,18 +265,11 @@ def benchmark_torch_scaled_mm(
 ) -> Timing:
     """Benchmark PyTorch's dense FP8 GEMM on the same numerical inputs.
 
-    The benchmark inputs use UE8M0 scales equal to one. E3M2 values can
-    therefore be losslessly expanded to E4M3 and passed to ``_scaled_mm``
-    with scalar unit scales. Expansion is preparation and stays outside the
-    timed region for this pre-quantized FP8 baseline.
+    The synthetic activation values and unit-scaled E3M2 weights are
+    representable in E4M3 with unit scales. Convert them before timing.
     """
-    a, b, sfa, sfb = tensors[:4]
-    a_fp8 = torch.ops.mxfp6.expand_fp6_to_fp8(a, m, k).view(
-        torch.float8_e4m3fn
-    )
-    b_fp8 = torch.ops.mxfp6.expand_fp6_to_fp8(b, n, k).view(
-        torch.float8_e4m3fn
-    )
+    a_fp8 = source.to(torch.float8_e4m3fn)
+    b_fp8 = mxfp6.expand_fp6_to_fp8(weight.values, weight.rows, weight.k)
     scale_a = torch.ones((), dtype=torch.float32, device="cuda")
     scale_b = torch.ones((), dtype=torch.float32, device="cuda")
     run = lambda: torch._scaled_mm(
@@ -375,9 +281,7 @@ def benchmark_torch_scaled_mm(
         use_fast_accum=False,
     )
     if check:
-        expected = torch.ops.mxfp6.gemm(
-            a, b, sfa, sfb, m, n, k, 1.0, out_dtype
-        )
+        expected = mxfp6.gemm(source, weight, out_dtype=out_dtype)
         torch.testing.assert_close(run(), expected, rtol=2e-3, atol=0.25)
         torch.cuda.synchronize()
     return benchmark_operation(
@@ -412,12 +316,9 @@ def main() -> None:
     parser.add_argument("--library", type=Path, default=DEFAULT_LIBRARY)
     parser.add_argument(
         "--activation-input",
-        choices=("packed", "fp16", "bf16"),
+        choices=("fp16", "bf16"),
         default="bf16",
-        help=(
-            "activation API to benchmark: legacy prepacked W6A6 or the real "
-            "FP16/BF16 -> MXFP8 -> W6A8 pipeline"
-        ),
+        help="activation dtype before quantization to MXFP8",
     )
     parser.add_argument(
         "--output-dtype",
@@ -476,16 +377,10 @@ def main() -> None:
     )
     torch.backends.cuda.matmul.allow_tf32 = False
     print(f"Device: {torch.cuda.get_device_name()} (SM120)")
-    if options.activation_input == "packed":
-        print(
-            "Op: packed MXFP6 activation compatibility path -> "
-            f"{options.output_dtype.upper()}"
-        )
-    else:
-        print(
-            f"Op: {options.activation_input.upper()} activation -> native "
-            f"MXFP8 x MXFP6 -> {options.output_dtype.upper()}"
-        )
+    print(
+        f"Op: {options.activation_input.upper()} activation -> native "
+        f"MXFP8 x MXFP6 -> {options.output_dtype.upper()}"
+    )
     print(
         "Latency: CUDA kernels only; native total is the sum of the "
         "independently measured GEMM and activation-conversion kernels"
@@ -493,66 +388,33 @@ def main() -> None:
     vllm_fp8_kernel_speedups: list[tuple[int, float]] = []
     torch_fp8_speedups: list[tuple[int, float]] = []
 
+    dtype = torch.float16 if options.activation_input == "fp16" else torch.bfloat16
     for index, (m, n, k) in enumerate(options.shapes):
         layer = SHAPE_NAMES.get((n, k), "custom")
-        tensors = make_inputs(m, n, k, options.seed + index)
-        _, b, _, sfb, a_codes, _, _, sfb_logical = tensors
-        packed_b = mxfp6.PackedMXFP6Tensor(b, sfb, n, k, sfb_logical)
-        source = None
-        if options.activation_input != "packed":
-            dtype = (
-                torch.float16
-                if options.activation_input == "fp16"
-                else torch.bfloat16
-            )
-            source = decode_e3m2(a_codes).to(device="cuda", dtype=dtype)
+        source, packed_b = make_inputs(mxfp6, m, n, k, options.seed + index, dtype)
         if index == 0 or options.check_all:
-            if source is None:
-                max_abs, diff = check_correctness(
-                    tensors, m, n, k, out_dtype
-                )
-            else:
-                max_abs, diff = check_float_correctness(
-                    mxfp6, source, packed_b, out_dtype
-                )
+            max_abs, diff = check_float_correctness(
+                mxfp6, source, packed_b, out_dtype
+            )
             correctness = f"max_abs={max_abs:.4g}, diff={diff:.3g}"
         else:
             correctness = "check=skipped"
 
-        if source is None:
-            timing = benchmark(
-                tensors,
-                m,
-                n,
-                k,
-                options.warmup,
-                options.iterations,
-                options.flush_l2_mb,
-                out_dtype,
-            )
-        else:
-            timing = benchmark_float(
-                mxfp6,
-                source,
-                packed_b,
-                options.warmup,
-                options.iterations,
-                options.flush_l2_mb,
-                out_dtype,
-            )
+        timing = benchmark_float(
+            mxfp6,
+            source,
+            packed_b,
+            options.warmup,
+            options.iterations,
+            options.flush_l2_mb,
+            out_dtype,
+        )
         compute_us = timing.kernel_us + timing.conversion_us
         compute_tflops = 2.0 * m * n * k / compute_us / 1.0e6
         kernel_tflops = 2.0 * m * n * k / timing.kernel_us / 1.0e6
-        input_bytes = n * k * 3 // 4
-        scale_bytes = n * k // 32
-        if source is None:
-            input_bytes += m * k * 3 // 4
-            scale_bytes += ((m + 127) // 128) * 128 * k // 32
-        else:
-            # Include source reads and quantizer output writes in the useful
-            # traffic represented by GEMM + quantization.
-            input_bytes += m * k * 3
-            scale_bytes += ((m + 127) // 128) * 128 * k // 32
+        # Include the floating activation reads and quantizer output writes.
+        input_bytes = n * k * 3 // 4 + m * k * 3
+        scale_bytes = (n + ((m + 127) // 128) * 128) * k // 32
         output_bytes = m * n * 2
         bandwidth = (
             input_bytes + scale_bytes + output_bytes
@@ -564,7 +426,7 @@ def main() -> None:
                 n,
                 k,
                 options.seed + index,
-                source.dtype if source is not None else torch.bfloat16,
+                source.dtype,
                 out_dtype,
                 options.iterations,
                 options.warmup,
@@ -580,10 +442,9 @@ def main() -> None:
             )
         if options.compare_torch_scaled_mm:
             torch_fp8_timing = benchmark_torch_scaled_mm(
-                tensors,
-                m,
-                n,
-                k,
+                mxfp6,
+                source,
+                packed_b,
                 options.iterations,
                 options.warmup,
                 options.flush_l2_mb,
@@ -599,23 +460,12 @@ def main() -> None:
             torch_fp8_speedups.append(
                 (m, torch_fp8_timing.kernel_us / timing.kernel_us)
             )
-        conversion_name = "expand" if source is None else "quant"
-        if timing.conversion_us > 0.0:
-            total_name = f"gemm+{conversion_name}"
-            timing_detail = (
-                f"gemm={timing.kernel_us:8.3f}, "
-                f"{conversion_name}={timing.conversion_us:6.3f}"
-            )
-        else:
-            total_name = "gemm"
-            timing_detail = f"gemm={timing.kernel_us:8.3f}"
-        compute_label = "packed-compat" if source is None else "w6a8"
         print(
             f" > Perf (layer={layer}, m={m:6}, n={n:6}, k={k:6}, "
-            f"layout=NT, input={options.activation_input}, "
-            f"{compute_label}): {total_name}={compute_us:8.3f} us "
-            f"({timing_detail}) | "
-            f"{compute_tflops:7.2f} {total_name} TFLOPS | "
+            f"layout=NT, input={options.activation_input}, w6a8): "
+            f"gemm+quant={compute_us:8.3f} us "
+            f"(gemm={timing.kernel_us:8.3f}, quant={timing.conversion_us:6.3f}) | "
+            f"{compute_tflops:7.2f} gemm+quant TFLOPS | "
             f"{kernel_tflops:7.2f} gemm TFLOPS | "
             f"{bandwidth:7.2f} GB/s | {correctness}{comparison}"
         )

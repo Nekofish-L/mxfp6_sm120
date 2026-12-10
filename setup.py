@@ -35,7 +35,6 @@ class CMakeBuild(build_ext):
             str(build_dir),
             "-DCMAKE_BUILD_TYPE=Release",
             "-DBUILD_TESTING=OFF",
-            "-DMXFP6_BUILD_STANDALONE=OFF",
             f"-DCMAKE_LIBRARY_OUTPUT_DIRECTORY={output_dir}",
             f"-DPython3_EXECUTABLE={sys.executable}",
         ]

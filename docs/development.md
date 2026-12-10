@@ -47,9 +47,9 @@ bash scripts/apply_cutlass_patches.sh --reverse
 Build generated profiler libraries and run fixed-shape search with:
 
 ```bash
-./scripts/build_profiler.sh w6a8
+./scripts/build_profiler.sh
 python3 benchmarks/autotune.py \
-  --mma=w6a8 --devices=0 --orientations=both \
+  --devices=0 --orientations=normal \
   --top-k=10 --output-dir=benchmarks/results/native_search
 ```
 

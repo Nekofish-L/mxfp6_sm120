@@ -133,7 +133,7 @@ class BuildIdentityTests(unittest.TestCase):
         detected = build / "CMakeFiles" / "4.0"
         detected.mkdir(parents=True)
         (detected / "CMakeCUDACompiler.cmake").write_text('set(CMAKE_CUDA_COMPILER_VERSION "13.0.88")\n')
-        configure = ["cmake", "-B", str(build), "-DMXFP6_BUILD_STANDALONE=OFF"]
+        configure = ["cmake", "-B", str(build)]
         with patch.object(writer.subprocess, "check_output", side_effect=lambda argv, **kw: "version of " + argv[0]):
             path = writer.write_build_info(self.package, build, configure)
         info = json.loads(path.read_text())

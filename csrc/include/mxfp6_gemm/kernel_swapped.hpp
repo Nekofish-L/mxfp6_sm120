@@ -9,8 +9,8 @@ namespace mxfp6_gemm::swapped {
 template <class TileM_, class TileN_, class TileK_, class MainloopSchedule_,
           class EpilogueTile_ = cutlass::epilogue::collective::EpilogueTileAuto,
           class TileScheduler_ = void, class StageCount_ = void,
-          class ElementPairA_ = mxfp6_gemm::ElementPairB,
-          class ElementPairB_ = mxfp6_gemm::ElementPairA,
+          class ElementPairA_ = mxfp6_gemm::ElementPairW6,
+          class ElementPairB_ = mxfp6_gemm::ElementPairA8,
           class ElementD_ = cutlass::half_t>
 struct KernelConfig {
   using ElementPairA = ElementPairA_;
@@ -95,106 +95,14 @@ struct KernelConfig {
       TileScheduler_, StageCount_, ElementPairA_, ElementPairB_, NewElementD>;
 };
 
-using Kernel128x8Stage2Cooperative = KernelConfig<
-    cute::_128, cute::_8, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    void, cutlass::gemm::collective::StageCount<2>>;
-using Kernel128x8Stage4Cooperative = KernelConfig<
-    cute::_128, cute::_8, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    void, cutlass::gemm::collective::StageCount<4>>;
-using Kernel128x8StreamK = KernelConfig<
-    cute::_128, cute::_8, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StreamKScheduler>;
-using Kernel128x16StreamK = KernelConfig<
-    cute::_128, cute::_16, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StreamKScheduler>;
-using Kernel128x32Stage3StreamK = KernelConfig<
-    cute::_128, cute::_32, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StreamKScheduler,
-    cutlass::gemm::collective::StageCount<3>>;
-using Kernel128x64StreamK = KernelConfig<
-    cute::_128, cute::_64, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StreamKScheduler>;
-using Kernel64x16x128Stage3Pingpong = KernelConfig<
-    cute::_64, cute::_16, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    void, cutlass::gemm::collective::StageCount<3>>;
-using Kernel64x16x256Stage3Pingpong = KernelConfig<
-    cute::_64, cute::_16, cute::_256,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    void, cutlass::gemm::collective::StageCount<3>>;
-using Kernel64x32x128Stage3Pingpong = KernelConfig<
-    cute::_64, cute::_32, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    void, cutlass::gemm::collective::StageCount<3>>;
-
-// Exact target-shape winners retained alongside the general portfolio.
-using TargetKernel128x8Stage4StaticCooperative = KernelConfig<
-    cute::_128, cute::_8, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StaticPersistentScheduler,
-    cutlass::gemm::collective::StageCount<4>>;
-using TargetKernel128x8StaticCooperative = KernelConfig<
-    cute::_128, cute::_8, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StaticPersistentScheduler>;
-using TargetKernel128x32Cooperative = KernelConfig<
-    cute::_128, cute::_32, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120>;
-using TargetKernel128x32StaticCooperative = KernelConfig<
-    cute::_128, cute::_32, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StaticPersistentScheduler>;
-using TargetKernel64x16x128Stage6StaticPingpong = KernelConfig<
-    cute::_64, cute::_16, cute::_128,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StaticPersistentScheduler,
-    cutlass::gemm::collective::StageCount<6>>;
-using TargetKernel64x16x256Pingpong = KernelConfig<
-    cute::_64, cute::_16, cute::_256,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StaticPersistentScheduler>;
-using TargetKernel64x16x256Stage3StaticPingpong = KernelConfig<
-    cute::_64, cute::_16, cute::_256,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StaticPersistentScheduler,
-    cutlass::gemm::collective::StageCount<3>>;
-using TargetKernel64x16x512Pingpong = KernelConfig<
-    cute::_64, cute::_16, cute::_512,
-    cutlass::gemm::KernelTmaWarpSpecializedPingpongMxf8f6f4Sm120,
-    cutlass::epilogue::collective::EpilogueTileAuto,
-    cutlass::gemm::StaticPersistentScheduler>;
-
 // Mixed W6A8 swapped path for D.T = W6 @ A8.T.
 // Pruned to the single non-dominated swapped CUTLASS kernel (64x128 logical
 // cooperative tile for transition & half-tile M%128 in [1..64]); small-batch
 // decode M<=64 is handled by custom w6a8_small_batch kernels.
-using ElementPairB8 = cutlass::mx_float8_t<cutlass::float_e4m3_t>;
 using KernelW6A8_128x64Stage3Cooperative = KernelConfig<
     cute::_128, cute::_64, cute::_128,
     cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120,
     cutlass::epilogue::collective::EpilogueTileAuto,
     cutlass::gemm::PersistentScheduler,
-    cutlass::gemm::collective::StageCount<3>,
-    mxfp6_gemm::ElementPairB, ElementPairB8>;
+    cutlass::gemm::collective::StageCount<3>>;
 }  // namespace mxfp6_gemm::swapped

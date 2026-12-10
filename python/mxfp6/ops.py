@@ -1932,31 +1932,6 @@ def grouped_gemm_w6a8(
     return output
 
 
-def gemm_packed(
-    a: torch.Tensor,
-    b: torch.Tensor,
-    sfa: torch.Tensor,
-    sfb: torch.Tensor,
-    m: int,
-    n: int,
-    k: int,
-    alpha: float = 1.0,
-    *,
-    out_dtype: torch.dtype = torch.float16,
-) -> torch.Tensor:
-    """Low-level ``A @ B.T`` for already packed values and scales."""
-    out_dtype = _validate_output_dtype(out_dtype)
-    _validate_problem(m, n, k)
-    for tensor, name in ((a, "a"), (b, "b"), (sfa, "sfa"), (sfb, "sfb")):
-        _require_cuda_uint8_contiguous(tensor, name)
-    devices = {a.device, b.device, sfa.device, sfb.device}
-    if len(devices) != 1:
-        raise ValueError("a, b, sfa, and sfb must be on the same CUDA device")
-    _require_sm120(a.device)
-    load_library()
-    return torch.ops.mxfp6.gemm(a, b, sfa, sfb, m, n, k, alpha, out_dtype)
-
-
 def gemm_w6a8(
     a: MXFP8Tensor,
     b: PackedMXFP6Tensor,
@@ -2173,18 +2148,15 @@ def warmup_w6a8(
 
 
 def gemm(
-    a: torch.Tensor | MXFP8Tensor | PackedMXFP6Tensor,
+    a: torch.Tensor | MXFP8Tensor,
     b: PackedMXFP6Tensor,
     alpha: float = 1.0,
     *,
     out_dtype: torch.dtype = torch.float16,
 ) -> torch.Tensor:
-    """Compute ``A @ B.T`` using the native current-repository kernels.
+    """Compute ``A @ B.T`` with packed MXFP6 weights and MXFP8 activations.
 
-    FP16/BF16 activation tensors are dynamically mapped 16-to-8 and use W6A8
-    for every batch size. :class:`MXFP8Tensor` skips that conversion. Packed
-    MXFP6 activation inputs retain the legacy W6A6-compatible API.
-
+    FP16/BF16 activations are quantized to MXFP8 before GEMM.
     """
     out_dtype = _validate_output_dtype(out_dtype)
     if isinstance(a, torch.Tensor):
@@ -2199,51 +2171,7 @@ def gemm(
             raise TypeError("MXFP8 activation requires a PackedMXFP6Tensor weight")
         return gemm_w6a8(a, b, alpha, out_dtype=out_dtype)
 
-    if not isinstance(a, PackedMXFP6Tensor):
-        raise TypeError(
-            "a must be an FP16/BF16 Tensor, MXFP8Tensor, or PackedMXFP6Tensor"
-        )
-
-    if not isinstance(b, PackedMXFP6Tensor):
-        raise TypeError("b must be a PackedMXFP6Tensor instance")
-    if a.k != b.k:
-        raise ValueError(f"a.k and b.k must match; got {a.k} and {b.k}")
-    if a.device != b.device:
-        raise ValueError("a and b must be on the same CUDA device")
-    return gemm_packed(
-        a.values,
-        b.values,
-        a.scales,
-        b.scales,
-        a.rows,
-        b.rows,
-        a.k,
-        alpha,
-        out_dtype=out_dtype,
-    )
-
-
-def gemm_from_codes(
-    a_codes: torch.Tensor,
-    b_codes: torch.Tensor,
-    sfa_logical: torch.Tensor,
-    sfb_logical: torch.Tensor,
-    alpha: float = 1.0,
-    *,
-    out_dtype: torch.dtype = torch.float16,
-) -> torch.Tensor:
-    """Convenience path that packs both operands before ``A @ B.T``.
-
-    For inference, prepack persistent weights with :func:`pack_operand` and use
-    :func:`gemm`; this convenience function intentionally includes conversion
-    costs on every call.
-    """
-    return gemm(
-        pack_operand(a_codes, sfa_logical),
-        pack_operand(b_codes, sfb_logical),
-        alpha,
-        out_dtype=out_dtype,
-    )
+    raise TypeError("a must be an FP16/BF16 Tensor or MXFP8Tensor")
 
 
 def is_tuned_shape(m: int, n: int, k: int) -> bool:

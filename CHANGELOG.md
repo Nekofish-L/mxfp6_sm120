@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Removed
+
+- Removed W6A6 GEMM, including `torch.ops.mxfp6.gemm`, `mxfp6.gemm_packed`,
+  and `mxfp6.gemm_from_codes`. Use FP16, BF16, or MXFP8 activations with
+  `mxfp6.gemm` for packed MXFP6 weights.
+
 ## 0.3.2 - 2026-11-19
 
 ### Added
