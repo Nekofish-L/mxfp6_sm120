@@ -840,12 +840,6 @@ def test_qwen35_b1_specialization(mxfp6) -> None:
     torch.testing.assert_close(
         separate_activation_scales, activation_scales, rtol=0, atol=0
     )
-    torch.testing.assert_close(
-        separate_w1_partial.flatten()[: 144 * 128],
-        combined_w1_partial.flatten()[: 144 * 128],
-        rtol=0,
-        atol=0,
-    )
 
     base_ids = torch.tensor(
         [0, 7, 15, 31, 63, 95, 127, 255],
@@ -1171,9 +1165,6 @@ def test_qwen35_b1_specialization(mxfp6) -> None:
         shared_weight_scales=w2_scales[256 * 2048 * 8 :],
     )
     torch.testing.assert_close(separate_output, output, rtol=0, atol=0)
-    torch.testing.assert_close(
-        separate_w2_partial, combined_w2_partial, rtol=0, atol=0
-    )
 
     zero_topk_weights = torch.zeros_like(topk_weights)
     gate_open = torch.full_like(shared_gate, 20)

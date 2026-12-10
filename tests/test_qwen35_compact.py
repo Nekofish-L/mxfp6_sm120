@@ -69,7 +69,8 @@ def _assert_matches_grouped(workspace, output, hidden, logits, weights):
         quantized, logical, ids, None, 256, permuted
     )
     gate_up = hidden.new_empty((ids.numel(), 512))
-    mxfp6.grouped_gemm_w6a8_out(gate_up, permuted, packed, w1, s1, offsets, scale_offsets)
+    # Use sequential K-reduction (tile_n=64) so reference gate_up matches fused W1 FP32 order bit-for-bit.
+    mxfp6.grouped_gemm_w6a8_out(gate_up, permuted, packed, w1, s1, offsets, scale_offsets, tile_n=64)
     activated, scales, _ = mxfp6.silu_and_mul_mxfp8_grouped(gate_up, offsets, scale_offsets)
     routed = torch.empty_like(workspace.routed_output)
     mxfp6.grouped_gemm_w6a8_out(routed, activated, scales, w2, s2, offsets, scale_offsets)

@@ -1,0 +1,44 @@
+{
+  "version": 1,
+  "method": "SM-aware deployment-L2 wave + roofline static dispatch over 8 orthogonal zero-spill TMA MoE configs (3 direct-grid small-batch + 1 swapped persistent + 4 normal pipe-tile, no hardcoded shape table)",
+  "default_sm_count": 170,
+  "configs": {
+    "dir_sb_16x8_k512_wk4": 0,
+    "dir_sb_64x8_k256_wk2": 1,
+    "dir_sb_64x8_k128": 2,
+    "sb_128x32_k128": 3,
+    "pt_32x128_s3": 4,
+    "pt_64x128_s2": 5,
+    "pt_128x128_s3": 6,
+    "pt_128x256_s2": 7
+  },
+  "small_batch": {
+    "short_k_max": 512,
+    "r_max_short_k": 10.5,
+    "r_max_deep_k": 9.5,
+    "deep_k_min": 1024,
+    "sparse_expert_ratio": 8,
+    "wide_n_per_sm": 16
+  },
+  "mid_batch": {
+    "r_max": 58.0,
+    "swapped_deep_k_min": 1024,
+    "swapped_max_n": 1024,
+    "pt32_r_max": 26.0
+  },
+  "large_batch": {
+    "multiwave_raw_weight": 0.88,
+    "mem_weight": 0.55,
+    "pad_base": 0.45,
+    "pad_weight": 0.55,
+    "pt_64x128_peak": 1.000,
+    "pt_64x128_k_overhead": 80.0,
+    "pt_128x128_peak": 1.060,
+    "pt_128x128_k_overhead": 120.0,
+    "pt_128x256_min_n": 256,
+    "pt_128x256_min_k": 1024,
+    "pt_128x256_min_r": 132.0,
+    "pt_128x256_peak": 1.150,
+    "pt_128x256_k_overhead": 260.0
+  }
+}

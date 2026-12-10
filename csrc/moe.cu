@@ -21,6 +21,9 @@
 #include "cutlass/util/packed_stride.hpp"
 #include "mxfp6_gemm/kernel_grouped.hpp"
 #include "mxfp6_gemm/quantization.hpp"
+#include "mxfp6_gemm/w6a8_moe_dispatch_policy.hpp"
+#include "mxfp6_gemm/w6a8_moe_grouped_launch.hpp"
+#include "mxfp6_gemm/w6a8_moe_qwen35_fast_launch.hpp"
 
 using namespace cute;
 
@@ -56,6 +59,14 @@ bool grouped_fixed_tensormaps() {
 bool grouped_explicit_tiles() {
   char const* value = std::getenv("MXFP6_GROUPED_EXPLICIT_TILES");
   return value != nullptr && value[0] == '1';
+}
+
+bool qwen35_fast_disabled() {
+  static bool const disabled = []() {
+    char const* value = std::getenv("MXFP6_DISABLE_QWEN35_FAST");
+    return value != nullptr && value[0] == '1';
+  }();
+  return disabled;
 }
 
 bool grouped_dual_cta_persistent() {
@@ -4284,6 +4295,16 @@ void qwen35_grouped_w1_silu_mxfp8_out_cuda(
       properties.major == 12 && properties.minor == 0,
       "fused grouped W1 requires SM120");
   auto stream = c10::cuda::getCurrentCUDAStream(activation.get_device());
+  if (!qwen35_fast_disabled() &&
+      (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0) {
+    mxfp6_w6a8_qwen35_fast::launch_grouped_w1_silu_mxfp8_fast(
+        output, output_scales, activation, activation_scales,
+        weight, weight_scales, expert_offsets, scale_offsets,
+        source_tokens_ptr, nullptr, 0, use_pdl,
+        activation.get_device(), stream.stream());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   direct_moe::launch_grouped_w1_silu_mxfp8(
       output,
       output_scales,
@@ -7248,6 +7269,24 @@ void array_gemm_w6a8_reduce_out_cuda(
       properties.major == 12 && properties.minor == 0,
       "fused array MXFP6 reduce requires SM120");
   auto stream = c10::cuda::getCurrentCUDAStream(device_index);
+  if (!qwen35_fast_disabled() && !external_shared &&
+      k == 256 && weight_row_bytes == 192 && (n % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0 &&
+      (!separate_shared ||
+       (reinterpret_cast<uintptr_t>(shared_weight_arg->data_ptr()) & 15) == 0)) {
+    bool const use_pdl =
+        tokens <= 8 && output.scalar_type() == at::kBFloat16 &&
+        topk_ids.scalar_type() == at::kInt;
+    mxfp6_w6a8_qwen35_fast::launch_w2_reduce_tma_fast(
+        output, activation, logical_scales, weight, weight_scales,
+        separate_shared ? &*shared_weight_arg : nullptr,
+        separate_shared ? &*shared_weight_scales_arg : nullptr,
+        topk_ids, topk_weights, shared_gate,
+        gate_type, gate_stride, gate_column, use_pdl,
+        device_index, stream.stream());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   bool const use_qwen_b2_pdl =
       !external_shared &&
       tokens == 2 && n == 2048 && k == 256 &&
@@ -7510,126 +7549,9 @@ void dispatch_grouped_w6a8(
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
-  if (k == 64) {
+  if (k == 64 || tile_n == -14) {
     using Kernel =
         typename mxfp6_gemm::grouped::Kernel128x8x64::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == -1) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel128x8x256::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == -9) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel64x8x256Pingpong::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == -10) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel64x8x128CooperativeStage4::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == -3) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel128x8x256Stage3::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == -8) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel256x8x128::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == -13) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel256x8x64::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == -14) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel128x8x64::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == -4) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel128x8x128Stage4::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == -6) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel128x8x128Stage6::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == 16) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel128x16x128Pingpong::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == 32) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel128x32x128::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == 64) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel128x64x128::
-            template RebindOutput<ElementD>;
-    launch_grouped_w6a8<Kernel>(
-        output, activation, activation_scales, weight, weight_scales,
-        expert_offsets, scale_offsets, n, k, use_pdl);
-    return;
-  }
-  if (tile_n == 128) {
-    using Kernel =
-        typename mxfp6_gemm::grouped::Kernel128x128x128::
             template RebindOutput<ElementD>;
     launch_grouped_w6a8<Kernel>(
         output, activation, activation_scales, weight, weight_scales,
@@ -7637,7 +7559,7 @@ void dispatch_grouped_w6a8(
     return;
   }
   using Kernel =
-      typename mxfp6_gemm::grouped::Kernel128x8x128::
+      typename mxfp6_gemm::grouped::Kernel128x64x128::
           template RebindOutput<ElementD>;
   launch_grouped_w6a8<Kernel>(
       output, activation, activation_scales, weight, weight_scales,
@@ -7731,9 +7653,10 @@ void grouped_gemm_w6a8_out_cuda(
           tile_n == -8 || tile_n == -6 || tile_n == -4 ||
           tile_n == -3 || tile_n == -1 || tile_n == 0 || tile_n == 8 ||
           tile_n == 16 || tile_n == 32 ||
-          tile_n == 64 || tile_n == 128,
+          tile_n == 64 || tile_n == 128 ||
+          (tile_n >= 100 && tile_n <= 107),
       "tile_n must be -14, -13, -11, -10, "
-      "-9, -8, -6, -4, -3, -1, 0, 8, 16, 32, 64, or 128");
+      "-9, -8, -6, -4, -3, -1, 0, 8, 16, 32, 64, 128, or 100..107");
 
   int const device_index = activation.get_device();
   cudaDeviceProp const& properties =
@@ -7744,18 +7667,38 @@ void grouped_gemm_w6a8_out_cuda(
       properties.major, properties.minor);
 
   int selected_tile_n = static_cast<int>(tile_n);
+  if (selected_tile_n >= 100 && selected_tile_n <= 107) {
+    TORCH_CHECK(k % 128 == 0, "w6a8_moe_grouped requires k % 128 == 0");
+    mxfp6_w6a8_moe_grouped::launch_moe_grouped(
+        output, activation, activation_scales, weight, weight_scales,
+        expert_offsets, scale_offsets,
+        static_cast<int>(num_experts), static_cast<int>(m),
+        static_cast<int>(n), static_cast<int>(k),
+        device_index, use_pdl, selected_tile_n - 100);
+    return;
+  }
+  // SM-aware static dispatch over the pruned 8-config zero-spill TMA MoE set
+  // for default (tile_n == 0) and Qwen3.5 grouped W2 (tile_n == -11) when
+  // K is 128-aligned and pointers satisfy TMA 16-byte alignment.
+  if (!qwen35_fast_disabled() &&
+      (selected_tile_n == 0 || selected_tile_n == -11) &&
+      (k % 128 == 0) &&
+      (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(activation.data_ptr()) & 15) == 0) {
+    int const cfg_id = mxfp6_w6a8_moe_dispatch::select_moe_config(
+        static_cast<int>(m), static_cast<int>(num_experts),
+        static_cast<int>(n), static_cast<int>(k),
+        properties.multiProcessorCount);
+    mxfp6_w6a8_moe_grouped::launch_moe_grouped(
+        output, activation, activation_scales, weight, weight_scales,
+        expert_offsets, scale_offsets,
+        static_cast<int>(num_experts), static_cast<int>(m),
+        static_cast<int>(n), static_cast<int>(k),
+        device_index, use_pdl, cfg_id);
+    return;
+  }
   if (selected_tile_n == 0) {
-    int64_t const active_expert_bound = std::min(m, num_experts);
-    int64_t const average_rows =
-        (m + active_expert_bound - 1) / active_expert_bound;
-    selected_tile_n =
-        average_rows >= 96
-        ? 128
-        : (average_rows >= 48
-               ? 64
-               : (average_rows >= 24
-                      ? 32
-                      : (average_rows >= 12 ? 16 : 8)));
+    selected_tile_n = 64;
   }
   if (output.scalar_type() == at::kBFloat16) {
     dispatch_grouped_w6a8<cutlass::bfloat16_t>(
@@ -8883,6 +8826,20 @@ void qwen35_w1_splitk_silu_mxfp8_out_cuda(
           properties.minor == 0 &&
           properties.cooperativeLaunch,
       "Qwen3.5 split-K W1 requires cooperative SM120");
+  if (!qwen35_fast_disabled() &&
+      (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0 &&
+      (!separate_shared ||
+       (reinterpret_cast<uintptr_t>(shared_weight_arg->data_ptr()) & 15) == 0)) {
+    auto stream = c10::cuda::getCurrentCUDAStream(activation.get_device());
+    mxfp6_w6a8_qwen35_fast::launch_w1_splitk_silu_mxfp8_fast(
+        output, output_scales, activation, logical_scales,
+        weight, weight_scales,
+        separate_shared ? &*shared_weight_arg : nullptr,
+        separate_shared ? &*shared_weight_scales_arg : nullptr,
+        topk_ids, include_shared, activation.get_device(), stream.stream());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   int active_blocks = 0;
   bool use_compact_four_token_grid = false;
   if (separate_shared && tokens == 1) {
@@ -9454,6 +9411,20 @@ void qwen35_w2_splitk_reduce_out_cuda(
           properties.minor == 0 &&
           properties.cooperativeLaunch,
       "Qwen3.5 split-K W2 requires cooperative SM120");
+  if (!qwen35_fast_disabled() &&
+      (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0 &&
+      (!separate_shared ||
+       (reinterpret_cast<uintptr_t>(shared_weight_arg->data_ptr()) & 15) == 0)) {
+    auto stream = c10::cuda::getCurrentCUDAStream(activation.get_device());
+    mxfp6_w6a8_qwen35_fast::launch_w2_splitk_reduce_b1_fast(
+        output, activation, logical_scales, weight, weight_scales,
+        separate_shared ? &*shared_weight_arg : nullptr,
+        separate_shared ? &*shared_weight_scales_arg : nullptr,
+        topk_ids, topk_weights, shared_gate,
+        activation.get_device(), stream.stream());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   int active_blocks = 0;
   C10_CUDA_CHECK(
       cudaOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -9661,6 +9632,15 @@ void qwen35_router_quant_out_cuda(
   at::Tensor const* shared_gate_weight = separate_shared
       ? &*shared_gate_weight_arg
       : nullptr;
+  if (!qwen35_fast_disabled()) {
+    mxfp6_w6a8_qwen35_fast::launch_router_quant_fast(
+        quantized, logical_scales, routed_logits,
+        topk_weights, topk_ids, shared_gate,
+        hidden, gate_weight, shared_gate_weight,
+        renormalize, hidden.get_device(), stream.stream());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   if (separate_shared && tokens == 1) {
     qwen35_router::launch<1, true>(
         quantized, logical_scales, routed_logits,
@@ -10189,17 +10169,55 @@ void qwen35_compact_gemm_out_cuda(
       inverse_permutation, hidden, router_logits, std::nullopt, std::nullopt,
       std::nullopt, source_tokens, true);
   auto stream = c10::cuda::getCurrentCUDAStream(hidden.get_device());
-  direct_moe::launch_grouped_w1_silu_mxfp8_impl<true, true, true>(
-      activated, activated_scales, quantized, dense_scales, w1, w1_scales,
-      expert_offsets, scale_offsets, source_tokens.data_ptr<int32_t>(), true,
-      stream.stream(), {}, compact_tiles);
+  if (!qwen35_fast_disabled()) {
+    int const compact_grid_y = static_cast<int>(
+        w1.size(0) + (activated.size(0) + direct_moe::kTileN - 1) / direct_moe::kTileN);
+    direct_moe::prepare_compact_w1_tiles<<<1, qwen35_router::kRoutedExperts, 0, stream.stream()>>>(
+        expert_offsets.data_ptr<int64_t>(), compact_tiles);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    mxfp6_w6a8_qwen35_fast::launch_grouped_w1_silu_mxfp8_fast(
+        activated, activated_scales, quantized, dense_scales, w1, w1_scales,
+        expert_offsets, scale_offsets, source_tokens.data_ptr<int32_t>(),
+        compact_tiles, compact_grid_y, true, hidden.get_device(), stream.stream());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  } else {
+    direct_moe::launch_grouped_w1_silu_mxfp8_impl<true, true, true>(
+        activated, activated_scales, quantized, dense_scales, w1, w1_scales,
+        expert_offsets, scale_offsets, source_tokens.data_ptr<int32_t>(), true,
+        stream.stream(), {}, compact_tiles);
+  }
   grouped_gemm_w6a8_out_cuda(routed_output, activated, activated_scales, w2,
                              w2_scales, expert_offsets, scale_offsets, 0, true);
+}
+
+std::string w6a8_moe_policy_sha256() {
+  return std::string(mxfp6_w6a8_moe_dispatch::kPolicySha256);
+}
+
+int64_t w6a8_moe_select_config(
+    int64_t total_rows,
+    int64_t num_experts,
+    int64_t n,
+    int64_t k,
+    int64_t sm_count) {
+  TORCH_CHECK(
+      total_rows > 0 && num_experts > 0 && n > 0 && k > 0,
+      "total_rows, num_experts, n, and k must be positive");
+  return static_cast<int64_t>(mxfp6_w6a8_moe_dispatch::select_moe_config(
+      static_cast<int>(total_rows), static_cast<int>(num_experts),
+      static_cast<int>(n), static_cast<int>(k), static_cast<int>(sm_count)));
 }
 
 }  // namespace mxfp6_gemm::torch_ext
 
 TORCH_LIBRARY_FRAGMENT(mxfp6, m) {
+  m.def(
+      "w6a8_moe_policy_sha256() -> str",
+      &mxfp6_gemm::torch_ext::w6a8_moe_policy_sha256);
+  m.def(
+      "w6a8_moe_select_config(int total_rows, int num_experts, int n, int k, "
+      "int sm_count=0) -> int",
+      &mxfp6_gemm::torch_ext::w6a8_moe_select_config);
   m.def(
       "quantize_mxfp8_logical(Tensor input) "
       "-> (Tensor values, Tensor scales)");
