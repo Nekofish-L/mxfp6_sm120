@@ -26,6 +26,7 @@
 #include "mxfp6_gemm/w6a8_moe_dispatch_policy.hpp"
 #include "mxfp6_gemm/w6a8_moe_grouped_launch.hpp"
 #include "mxfp6_gemm/w6a8_moe_qwen35_fast_launch.hpp"
+#include "mxfp_common/launch_utils.cuh"
 
 using namespace cute;
 
@@ -8073,6 +8074,29 @@ void dispatch_grouped_w6a8(
       expert_offsets, scale_offsets, n, k, use_pdl);
 }
 
+void launch_moe_grouped_policy(
+    at::Tensor& output,
+    at::Tensor const& activation,
+    at::Tensor const& activation_scales,
+    at::Tensor const& weight,
+    at::Tensor const& weight_scales,
+    at::Tensor const& expert_offsets,
+    at::Tensor const& scale_offsets,
+    int num_experts,
+    int total_rows,
+    int n_cols,
+    int k,
+    int device_index,
+    int sm_count,
+    bool use_pdl) {
+  int const cfg_id = mxfp6_w6a8_moe_dispatch::select_moe_config(
+      total_rows, num_experts, n_cols, k, sm_count);
+  mxfp6_w6a8_moe_grouped::launch_moe_grouped(
+      output, activation, activation_scales, weight, weight_scales,
+      expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
+      device_index, use_pdl, cfg_id);
+}
+
 void grouped_gemm_w6a8_out_cuda(
     at::Tensor& output,
     at::Tensor const& activation,
@@ -8155,15 +8179,12 @@ void grouped_gemm_w6a8_out_cuda(
            kScaleGroupsPerAtom * kScaleGroupsPerAtom),
       "weight_scales is too small for the packed scale atom");
   TORCH_CHECK(
-      tile_n == -14 || tile_n == -13 ||
-          tile_n == -11 || tile_n == -10 || tile_n == -9 ||
-          tile_n == -8 || tile_n == -6 || tile_n == -4 ||
-          tile_n == -3 || tile_n == -1 || tile_n == 0 || tile_n == 8 ||
-          tile_n == 16 || tile_n == 32 ||
-          tile_n == 64 || tile_n == 128 ||
+      tile_n == -14 || tile_n == -11 || tile_n == 0 || tile_n == 64 ||
           (tile_n >= 100 && tile_n <= 107),
-      "tile_n must be -14, -13, -11, -10, "
-      "-9, -8, -6, -4, -3, -1, 0, 8, 16, 32, 64, 128, or 100..107");
+      "tile_n must be 0 (auto policy), -11 (Qwen3.5 fallback), "
+      "-14 (K=64 compact), 64 (CUTLASS 128x64x128), or "
+      "100..107 (explicit TMA MoE config 0..7); got ",
+      tile_n);
 
   int const device_index = activation.get_device();
   cudaDeviceProp const& properties =
@@ -8192,16 +8213,12 @@ void grouped_gemm_w6a8_out_cuda(
       (k % 128 == 0) &&
       (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0 &&
       (reinterpret_cast<uintptr_t>(activation.data_ptr()) & 15) == 0) {
-    int const cfg_id = mxfp6_w6a8_moe_dispatch::select_moe_config(
-        static_cast<int>(m), static_cast<int>(num_experts),
-        static_cast<int>(n), static_cast<int>(k),
-        properties.multiProcessorCount);
-    mxfp6_w6a8_moe_grouped::launch_moe_grouped(
+    launch_moe_grouped_policy(
         output, activation, activation_scales, weight, weight_scales,
         expert_offsets, scale_offsets,
         static_cast<int>(num_experts), static_cast<int>(m),
         static_cast<int>(n), static_cast<int>(k),
-        device_index, use_pdl, cfg_id);
+        device_index, properties.multiProcessorCount, use_pdl);
     return;
   }
   if (selected_tile_n == 0) {
@@ -10611,16 +10628,12 @@ void qwen35_topk_quant_route_out_cuda(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if (fused_grouped) {
     if (use_tma_fused_grouped) {
-      int const cfg_id = mxfp6_w6a8_moe_dispatch::select_moe_config(
-          static_cast<int>(routes), qwen35_router::kRoutedExperts,
-          static_cast<int>(weight_arg->size(1)), qwen35_router::kHidden,
-          properties.multiProcessorCount);
-      mxfp6_w6a8_moe_grouped::launch_moe_grouped(
+      launch_moe_grouped_policy(
           *grouped_output_arg, permuted_activation, grouped_scales,
           *weight_arg, *weight_scales_arg, expert_offsets, scale_offsets,
           qwen35_router::kRoutedExperts, static_cast<int>(routes),
           static_cast<int>(weight_arg->size(1)), qwen35_router::kHidden,
-          hidden.get_device(), /*use_pdl=*/true, cfg_id);
+          hidden.get_device(), properties.multiProcessorCount, /*use_pdl=*/true);
     } else {
       launch_qwen35_grouped_from_metadata(
           *grouped_output_arg,
@@ -10729,9 +10742,13 @@ int64_t w6a8_moe_select_config(
   TORCH_CHECK(
       total_rows > 0 && num_experts > 0 && n > 0 && k > 0,
       "total_rows, num_experts, n, and k must be positive");
+  TORCH_CHECK(sm_count >= 0, "sm_count must be non-negative; got ", sm_count);
+  int const effective_sms = sm_count > 0
+      ? static_cast<int>(sm_count)
+      : mxfp_common::active_sm_count(-1, mxfp6_w6a8_moe_dispatch::kDefaultSmCount);
   return static_cast<int64_t>(mxfp6_w6a8_moe_dispatch::select_moe_config(
       static_cast<int>(total_rows), static_cast<int>(num_experts),
-      static_cast<int>(n), static_cast<int>(k), static_cast<int>(sm_count)));
+      static_cast<int>(n), static_cast<int>(k), effective_sms));
 }
 
 }  // namespace mxfp6_gemm::torch_ext

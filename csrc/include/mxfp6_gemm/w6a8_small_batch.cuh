@@ -28,6 +28,8 @@
 #include "cute/arch/copy_sm90_tma.hpp"
 #include "cutlass/arch/barrier.h"
 #include "cutlass/cuda_host_adapter.hpp"
+#include "mxfp6_gemm/w6a8_launch.hpp"
+#include "mxfp_common/launch_utils.cuh"
 #include "mxfp_common/pdl.cuh"
 
 namespace mxfp6_w6a8_small_batch {
@@ -416,25 +418,11 @@ struct SplitKWorkspace {
   at::Tensor barriers;
 };
 
-struct StreamKey {
-  int device;
-  uintptr_t stream;
-  bool operator==(StreamKey const& o) const {
-    return device == o.device && stream == o.stream;
-  }
-};
-
-struct StreamKeyHash {
-  size_t operator()(StreamKey const& k) const {
-    return std::hash<int>{}(k.device) ^ (std::hash<uintptr_t>{}(k.stream) << 1);
-  }
-};
-
 inline std::pair<float*, int*> get_splitk_workspace(
     int device_index, cudaStream_t stream, int64_t partial_floats, int64_t num_tiles) {
   static std::mutex mu;
-  static std::unordered_map<StreamKey, SplitKWorkspace, StreamKeyHash> pool;
-  StreamKey key{device_index, reinterpret_cast<uintptr_t>(stream)};
+  static std::unordered_map<mxfp_common::StreamKey, SplitKWorkspace, mxfp_common::StreamKeyHash> pool;
+  mxfp_common::StreamKey key{device_index, reinterpret_cast<uintptr_t>(stream)};
   std::lock_guard<std::mutex> lock(mu);
   auto& ws = pool[key];
   auto opts = at::TensorOptions().device(at::kCUDA, device_index);
@@ -447,34 +435,6 @@ inline std::pair<float*, int*> get_splitk_workspace(
     ws.barriers = at::zeros({alloc_tiles}, opts.dtype(at::kInt));
   }
   return {ws.partials.data_ptr<float>(), ws.barriers.data_ptr<int>()};
-}
-
-inline CUtensorMap make_tma_map_fp6(void* ptr, int rows, int k, int tile_rows, int bk) {
-  CUtensorMap map{};
-  uint64_t dims[3] = {128, uint64_t(rows), uint64_t(k / 128)};
-  uint64_t strides[2] = {uint64_t(k) * 3 / 4, 96};
-  uint32_t box[3] = {128, uint32_t(tile_rows), uint32_t(bk / 128)};
-  uint32_t est[3] = {1, 1, 1};
-  CUresult st = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
-      &map, CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B, 3, ptr, dims, strides, box, est,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  TORCH_CHECK(st == CUDA_SUCCESS, "W6A8 FP6 TMA descriptor failed: ", int(st));
-  return map;
-}
-
-inline CUtensorMap make_tma_map_fp8(void* ptr, int rows, int k, int tile_rows, int bk) {
-  CUtensorMap map{};
-  uint64_t dims[3] = {128, uint64_t(rows), uint64_t(k / 128)};
-  uint64_t strides[2] = {uint64_t(k), 128};
-  uint32_t box[3] = {128, uint32_t(tile_rows), uint32_t(bk / 128)};
-  uint32_t est[3] = {1, 1, 1};
-  CUresult st = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
-      &map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, ptr, dims, strides, box, est,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  TORCH_CHECK(st == CUDA_SUCCESS, "W6A8 FP8 TMA descriptor failed: ", int(st));
-  return map;
 }
 
 template <class ElementOut, int BM, int BN, int BK, int Stages,
@@ -492,12 +452,14 @@ void launch_typed(
   static_assert(Bytes <= 99 * 1024, "w6a8_small_batch exceeds SM120 99 KiB smem limit");
 
   auto fn = gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK, SplitK>;
-  if constexpr (Bytes >= 48 * 1024) {
-    auto err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-    TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
-  }
-  auto ma = make_tma_map_fp6(b.data_ptr(), m, ki, BM, BK);
-  auto mb = make_tma_map_fp8(a.data_ptr(), n, ki, BN, BK);
+  struct SmemTag {};
+  mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, device_index);
+  auto ma = mxfp_common::make_tma_map_3d_fp6(
+      b.data_ptr(), m, ki, BM, BK,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "W6A8 FP6 TMA");
+  auto mb = mxfp_common::make_tma_map_3d_fp8(
+      a.data_ptr(), n, ki, BN, BK,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "W6A8 FP8 TMA");
   int const grid_x = (n + BN - 1) / BN;
   int const grid_y = (m + BM - 1) / BM;
   auto stream = at::cuda::getCurrentCUDAStream(device_index);
@@ -539,12 +501,5 @@ at::Tensor launch(
   }
   return out;
 }
-
-at::Tensor launch_small_batch(
-    at::Tensor const& a, at::Tensor const& b,
-    at::Tensor const& sfa, at::Tensor const& sfb,
-    int64_t m, int64_t n, int64_t k,
-    double alpha, int device_index, at::ScalarType out_dtype,
-    bool use_pdl, int64_t sub_config);
 
 }  // namespace mxfp6_w6a8_small_batch

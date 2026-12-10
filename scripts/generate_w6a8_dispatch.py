@@ -76,7 +76,10 @@ def evaluate_policy(
             if k >= dec["m64_sk2_min_k"]:
                 return t["sb_32x64_k256_sk2"]
             return t["sb_32x32_k512_wk2"]
-        if dec["m64_pt32_nps_lo"] <= nps < dec["m64_pt32_nps_hi"] and m < 64:
+        if (
+            dec["m64_pt32_nps_lo"] <= nps < dec["m64_pt32_nps_hi"]
+            and m < dec["m64_pt32_m_lt"]
+        ):
             return t["pt_32x128_an"]
         if nps < dec["m64_wide_nps"]:
             return t["pt_64x64_an"]
@@ -106,7 +109,7 @@ def evaluate_policy(
             if (
                 m <= tr["m_mid96_max"]
                 and _cdiv(m, 32) * _cdiv(n, 128) <= s
-                and nps >= 26.0
+                and nps >= tr["med_pt32_nps_min"]
             ):
                 return t["pt_32x128_an"]
             if stream_k and k >= tr["med_sk_kmin"]:
@@ -118,9 +121,9 @@ def evaluate_policy(
                 )
             return t["pt_64x64_an"]
         if nps < tr["wide_nps"]:
-            if m <= tr["m_mid96_max"] and nps < 46.0:
+            if m <= tr["m_mid96_max"] and nps < tr["wide_pt32_nps_max"]:
                 return t["pt_32x128_an"]
-            if m <= tr["m_mid96_max"] and nps >= 54.0:
+            if m <= tr["m_mid96_max"] and nps >= tr["wide_coop_nps_min"]:
                 return t["cut_64x128_coop"]
             return t["pt_64x128_am"]
         if nps < tr["ultra_wide_nps"]:
@@ -300,6 +303,7 @@ struct W6A8PolicyConfig {{
 
 inline constexpr char policy_sha256[] = "{sha}";
 inline constexpr int64_t default_policy_sm_count = {int(policy["default_sm_count"])};
+inline constexpr int64_t num_configs = {max(cfg[0] for cfg in t.values()) + 1};
 
 inline int64_t dispatch_cdiv(int64_t a, int64_t b) {{
   return (a + b - 1) / b;
@@ -371,7 +375,7 @@ inline W6A8PolicyConfig select_config(int64_t m, int64_t n, int64_t k,
       return {lit("sb_32x32_k512_wk2")};
     }}
     if (nps >= {flt(dec["m64_pt32_nps_lo"])} &&
-        nps < {flt(dec["m64_pt32_nps_hi"])} && m < 64) {{
+        nps < {flt(dec["m64_pt32_nps_hi"])} && m < {int(dec["m64_pt32_m_lt"])}) {{
       return {lit("pt_32x128_an")};
     }}
     if (nps < {flt(dec["m64_wide_nps"])}) {{
@@ -406,7 +410,7 @@ inline W6A8PolicyConfig select_config(int64_t m, int64_t n, int64_t k,
     if (nps < {flt(tr["med_nps"])}) {{
       if (m <= {int(tr["m_mid96_max"])} &&
           dispatch_cdiv(m, 32) * dispatch_cdiv(n, 128) <= s &&
-          nps >= 26.0) {{
+          nps >= {flt(tr["med_pt32_nps_min"])}) {{
         return {lit("pt_32x128_an")};
       }}
       if (stream_k && k >= {int(tr["med_sk_kmin"])}) {{
@@ -416,10 +420,10 @@ inline W6A8PolicyConfig select_config(int64_t m, int64_t n, int64_t k,
       return {lit("pt_64x64_an")};
     }}
     if (nps < {flt(tr["wide_nps"])}) {{
-      if (m <= {int(tr["m_mid96_max"])} && nps < 46.0) {{
+      if (m <= {int(tr["m_mid96_max"])} && nps < {flt(tr["wide_pt32_nps_max"])}) {{
         return {lit("pt_32x128_an")};
       }}
-      if (m <= {int(tr["m_mid96_max"])} && nps >= 54.0) {{
+      if (m <= {int(tr["m_mid96_max"])} && nps >= {flt(tr["wide_coop_nps_min"])}) {{
         return {lit("cut_64x128_coop")};
       }}
       return {lit("pt_64x128_am")};

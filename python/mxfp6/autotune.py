@@ -30,7 +30,7 @@ from ._loader import load_library
 
 AUTOTUNE_SCHEMA = 1
 CANDIDATE_ABI = "native-w6a8-18-v6"
-CANDIDATE_POLICY = "hybrid-all-families-through-m512-v3"
+CANDIDATE_POLICY = "hybrid-all-families-through-m512-v4"
 TIMING_POLICY = "gemm-cuda-graph-events-two-stage-v5"
 FALLBACK_CONFIG_ID = -1
 DEFAULT_AUTOTUNE_WARMUP = 3
@@ -60,6 +60,7 @@ KERNEL_NAMES = (
 )
 RASTER_NAMES = ("heuristic", "along_m", "along_n")
 SWIZZLES = (1, 2, 4, 8)
+CUTLASS_CONFIG_IDS = frozenset((14, 15, 16, 17))
 STREAM_K_CONFIG_IDS = frozenset((16, 17))
 
 
@@ -68,6 +69,7 @@ class W6A8Config:
     config_id: int
     swizzle: int
     raster_order: int
+    splits: int = 1
 
     @property
     def kernel(self) -> str:
@@ -127,10 +129,7 @@ def is_autotune_cache_only() -> bool:
 
 def is_stream_k_enabled() -> bool:
     """Return whether Stream-K kernels are enabled (enabled by default)."""
-    raw = os.environ.get("MXFP6_STREAM_K")
-    if raw is None:
-        return True
-    return raw.strip().lower() not in ("0", "false")
+    return _env_bool("MXFP6_STREAM_K", True)
 
 
 def should_tune_exact_shapes() -> bool:
@@ -309,6 +308,7 @@ def _config_from_dict(value: object) -> W6A8Config | None:
             int(value["config_id"]),
             int(value["swizzle"]),
             int(value["raster_order"]),
+            int(value.get("splits", 1)),
         )
     except (KeyError, TypeError, ValueError):
         return None
@@ -319,6 +319,8 @@ def _config_from_dict(value: object) -> W6A8Config | None:
     if config.swizzle not in SWIZZLES:
         return None
     if not 0 <= config.raster_order < len(RASTER_NAMES):
+        return None
+    if config.splits < 1:
         return None
     return config
 
@@ -393,16 +395,14 @@ def can_autotune_now() -> bool:
 
 
 def _kernel_ids(m: int, k: int) -> tuple[int, ...]:
-    # Every AOT kernel family is geometrically valid for any M, and M-regime
-    # shortlists provably excluded winners through M=512 (notably swapped
-    # 64x32x128-stage3 at n=5120, k=3072). Above that point the observed
-    # family gaps are small enough for finite-sample ranking noise to dominate
-    # the larger search. Keep the stable normal-family shortlist there; an
-    # offline run can still opt into every family by raising the threshold.
+    # Every AOT kernel family is geometrically valid for any M. Above
+    # _all_families_max_m(), observed family gaps are small enough for
+    # finite-sample ranking noise to dominate a full search, so keep the
+    # normal/pipe_tile shortlist there; offline runs can opt in via env.
     if m <= _all_families_max_m():
         kernels = list(range(len(KERNEL_NAMES)))
     elif m <= 16:
-        kernels = [0, 1, 2, 3, 4, 5, 7]
+        kernels = list(range(8))
     elif m <= 64:
         kernels = list(range(4, 15))
     else:
@@ -448,6 +448,7 @@ def _run_config(
         config.swizzle,
         config.raster_order,
         out_dtype,
+        config.splits,
     )
 
 
@@ -526,11 +527,14 @@ def _measure_config(
 
 def _candidate_configs(m: int, k: int) -> tuple[list[W6A8Config], list[int]]:
     kernel_ids = _kernel_ids(m, k)
-    coarse = [
-        W6A8Config(kernel_id, swizzle, 0)
-        for kernel_id in kernel_ids
-        for swizzle in SWIZZLES
-    ]
+    coarse: list[W6A8Config] = []
+    for kernel_id in kernel_ids:
+        if kernel_id in CUTLASS_CONFIG_IDS:
+            coarse.extend(
+                W6A8Config(kernel_id, swizzle, 0) for swizzle in SWIZZLES
+            )
+        else:
+            coarse.append(W6A8Config(kernel_id, 1, 0))
     return coarse, list(kernel_ids)
 
 
@@ -631,12 +635,16 @@ def _autotune_impl(
     if not top_kernel_ids:
         top_kernel_ids = kernel_ids[:3]
 
-    refined = [
-        W6A8Config(kernel_id, swizzle, raster)
-        for kernel_id in top_kernel_ids
-        for swizzle in SWIZZLES
-        for raster in range(len(RASTER_NAMES))
-    ]
+    refined: list[W6A8Config] = []
+    for kernel_id in top_kernel_ids:
+        if kernel_id in CUTLASS_CONFIG_IDS:
+            refined.extend(
+                W6A8Config(kernel_id, swizzle, raster)
+                for swizzle in SWIZZLES
+                for raster in range(len(RASTER_NAMES))
+            )
+        else:
+            refined.append(W6A8Config(kernel_id, 1, 0))
     random.Random((k << 42) ^ (n << 21) ^ m).shuffle(refined)
     refined_results: list[tuple[float, W6A8Config]] = []
     for config in refined:
@@ -739,7 +747,7 @@ def _install(
 ) -> None:
     if config.config_id == FALLBACK_CONFIG_ID:
         torch.ops.mxfp6.set_w6a8_config(
-            anchor, m, n, k, -1, 1, 0, out_dtype
+            anchor, m, n, k, -1, 1, 0, out_dtype, 1
         )
         return
     torch.ops.mxfp6.set_w6a8_config(
@@ -751,6 +759,7 @@ def _install(
         config.swizzle,
         config.raster_order,
         out_dtype,
+        config.splits,
     )
 
 

@@ -5,6 +5,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cstdint>
+#include "mxfp_common/launch_utils.cuh"
 
 namespace {
 // Accepted BA M16 prototype: kernel and staging constants are unchanged.
@@ -68,8 +69,8 @@ at::Tensor bf16_ba_m16(at::Tensor const& x, at::Tensor const& weight) {
   auto* props = at::cuda::getDeviceProperties(x.get_device());
   TORCH_CHECK(props->major == 12 && props->minor == 0, "bf16_ba_m16 requires SM120");
   auto output = at::empty({16, 32}, x.options());
-  C10_CUDA_CHECK(cudaFuncSetAttribute(
-      ba_full, cudaFuncAttributeMaxDynamicSharedMemorySize, SMEM));
+  struct SmemTag {};
+  mxfp_common::configure_dynamic_smem<SmemTag, SMEM>(ba_full, x.get_device());
   ba_full<<<dim3(2,2),512,SMEM,at::cuda::getCurrentCUDAStream(x.get_device())>>>(
       reinterpret_cast<const __nv_bfloat16*>(x.data_ptr<at::BFloat16>()),
       reinterpret_cast<const __nv_bfloat16*>(weight.data_ptr<at::BFloat16>()),

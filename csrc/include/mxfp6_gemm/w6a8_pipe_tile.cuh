@@ -22,6 +22,8 @@
 #include "cute/arch/copy_sm90_tma.hpp"
 #include "cutlass/arch/barrier.h"
 #include "cutlass/cuda_host_adapter.hpp"
+#include "mxfp6_gemm/w6a8_launch.hpp"
+#include "mxfp_common/launch_utils.cuh"
 #include "mxfp_common/pdl.cuh"
 
 namespace mxfp6_w6a8_pipe_tile {
@@ -426,38 +428,6 @@ void gemm(
 #endif
 }
 
-template <bool L256B>
-inline CUtensorMap make_tma_map128_fp8(void* ptr, int rows, int k, int tile_rows) {
-  CUtensorMap map{};
-  uint64_t dims[3] = {128, uint64_t(rows), uint64_t(k / 128)};
-  uint64_t strides[2] = {uint64_t(k), 128};
-  uint32_t box[3] = {128, uint32_t(tile_rows), 1};
-  uint32_t est[3] = {1, 1, 1};
-  auto promo = L256B ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
-  CUresult st = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
-      &map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, ptr, dims, strides, box, est,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-      promo, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  TORCH_CHECK(st == CUDA_SUCCESS, "W6A8 FP8 pipe_tile TMA descriptor failed: ", int(st));
-  return map;
-}
-
-template <bool L256B>
-inline CUtensorMap make_tma_map128_fp6(void* ptr, int rows, int k, int tile_rows) {
-  CUtensorMap map{};
-  uint64_t dims[3] = {128, uint64_t(rows), uint64_t(k / 128)};
-  uint64_t strides[2] = {uint64_t(k) * 3 / 4, 96};
-  uint32_t box[3] = {128, uint32_t(tile_rows), 1};
-  uint32_t est[3] = {1, 1, 1};
-  auto promo = L256B ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
-  CUresult st = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
-      &map, CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B, 3, ptr, dims, strides, box, est,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-      promo, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  TORCH_CHECK(st == CUDA_SUCCESS, "W6A8 FP6 pipe_tile TMA descriptor failed: ", int(st));
-  return map;
-}
-
 template <class ElementOut, int BM, int BN, int Stages, int WarpM, int WarpN,
           int GroupSize, bool AlongM, bool Persistent, bool TmaScales,
           int CacheHintMode = 0>
@@ -478,15 +448,21 @@ void launch_typed(
   static_assert(Bytes <= 99 * 1024, "w6a8_pipe_tile exceeds SM120 99 KiB smem limit");
 
   auto fn = gemm<ElementOut, BM, BN, Stages, WarpM, WarpN, GroupSize, AlongM, Persistent, TmaScales, CacheHintMode>;
-  if constexpr (Bytes >= 48 * 1024) {
-    auto err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-    TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
-  }
-  auto ma = make_tma_map128_fp8<TmaScales>(a.data_ptr(), m, k, BM);
-  auto mb = make_tma_map128_fp6<TmaScales>(b.data_ptr(), n, k, BN);
+  struct SmemTag {};
+  mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, device_index);
+  constexpr auto promo = TmaScales
+      ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B
+      : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+  auto ma = mxfp_common::make_tma_map_3d_fp8(
+      a.data_ptr(), m, k, BM, 128, promo, "W6A8 FP8 pipe_tile TMA");
+  auto mb = mxfp_common::make_tma_map_3d_fp6(
+      b.data_ptr(), n, k, BN, 128, promo, "W6A8 FP6 pipe_tile TMA");
   int total_tiles = ((m + BM - 1) / BM) * ((n + BN - 1) / BN);
-  int sms = at::cuda::getDeviceProperties(device_index)->multiProcessorCount;
-  int grid = Persistent ? min(total_tiles, sms) : total_tiles;
+  int grid = total_tiles;
+  if constexpr (Persistent) {
+    int sms = mxfp_common::active_sm_count(device_index);
+    grid = min(total_tiles, sms);
+  }
   auto stream = at::cuda::getCurrentCUDAStream(device_index);
   auto err = mxfp_common::launch_dependent_kernel(
       use_pdl, fn, dim3(grid), WarpM * WarpN * 32, Bytes, stream,
@@ -515,12 +491,5 @@ at::Tensor launch(
   }
   return out;
 }
-
-at::Tensor launch_pipe_tile(
-    at::Tensor const& a, at::Tensor const& b,
-    at::Tensor const& sfa, at::Tensor const& sfb,
-    int64_t m, int64_t n, int64_t k,
-    double alpha, int device_index, at::ScalarType out_dtype,
-    bool use_pdl, int64_t sub_config);
 
 }  // namespace mxfp6_w6a8_pipe_tile

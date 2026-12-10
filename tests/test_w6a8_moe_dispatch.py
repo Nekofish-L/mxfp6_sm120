@@ -252,3 +252,41 @@ def test_w6a8_moe_pdl_consumers_wait_before_reading_inputs(tmp_path):
                 mxfp6.array_gemm_w6a8_reduce_out(out, ac, acs, w2, w2s, ti, tw, sg)
             assert torch.equal(out, ref_out)
 
+
+def test_w6a8_moe_select_config_sm_count_and_python_wrapper():
+    """sm_count=0 must resolve to active GPU SMs and match Python wrapper."""
+    mxfp6.load_library()
+    active_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    for total_rows, experts, n, k in (
+        (8, 256, 512, 2048),
+        (512, 256, 2048, 256),
+        (4096, 256, 512, 2048),
+    ):
+        default_cfg = int(torch.ops.mxfp6.w6a8_moe_select_config(total_rows, experts, n, k, 0))
+        explicit_cfg = int(
+            torch.ops.mxfp6.w6a8_moe_select_config(total_rows, experts, n, k, active_sms)
+        )
+        assert default_cfg == explicit_cfg
+        assert mxfp6.select_w6a8_moe_config(total_rows, experts, n, k) == default_cfg
+
+    with pytest.raises(RuntimeError, match="sm_count must be non-negative"):
+        torch.ops.mxfp6.w6a8_moe_select_config(64, 256, 512, 2048, -1)
+    with pytest.raises(ValueError, match="sm_count must be non-negative"):
+        mxfp6.select_w6a8_moe_config(64, 256, 512, 2048, sm_count=-1)
+
+
+@pytest.mark.parametrize("bad_tile_n", [-8, 8, 16, 32, 128])
+def test_w6a8_moe_rejects_legacy_dead_tile_n(bad_tile_n):
+    """Dead legacy tile_n values must raise instead of silently falling back."""
+    mxfp6.load_library()
+    eo = torch.tensor([0, 4], device="cuda", dtype=torch.int64)
+    so = torch.tensor([0, 128], device="cuda", dtype=torch.int64)
+    act = torch.zeros((4, 128), device="cuda", dtype=torch.uint8).view(torch.float8_e4m3fn)
+    act_s = torch.full((128 * 4,), 127, device="cuda", dtype=torch.uint8)
+    w = torch.zeros((1, 128, 96), device="cuda", dtype=torch.uint8)
+    ws = torch.full((128 * 4,), 127, device="cuda", dtype=torch.uint8)
+    out = torch.empty((4, 128), device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="tile_n must be"):
+        mxfp6.grouped_gemm_w6a8_out(out, act, act_s, w, ws, eo, so, tile_n=bad_tile_n)
+
+

@@ -7,13 +7,13 @@
 #include <vector>
 #include "mxfp8_gemm/validation.hpp"
 #include "mxfp8_gemm/workspace.hpp"
-#include "mxfp8_gemm/pdl.cuh"
+#include "mxfp_common/launch_utils.cuh"
 
 #define MXFP8_ARGS at::Tensor const& a, at::Tensor const& b, at::Tensor const& sa, at::Tensor const& sb, at::Tensor const& out
-#define MXFP8_NATIVE(NAME) namespace NAME { int64_t mm_out(MXFP8_ARGS, int64_t tactic, int64_t splits, int64_t swizzle, std::optional<at::Tensor> workspace, bool query, int64_t sms); }
+#define MXFP8_NATIVE(NAME) namespace NAME { int64_t mm_out(MXFP8_ARGS, int64_t tactic, int64_t splits, int64_t swizzle, std::optional<at::Tensor> workspace, bool query, int64_t sms, bool use_pdl); }
 MXFP8_NATIVE(mxfp8_release_core)
 #undef MXFP8_NATIVE
-#define MXFP8_FAMILY(NAME, BASE, COUNT, RETURN) namespace mxfp8_##NAME { RETURN mm_out(MXFP8_ARGS, int64_t config); }
+#define MXFP8_FAMILY(NAME, BASE, COUNT, RETURN) namespace mxfp8_##NAME { RETURN mm_out(MXFP8_ARGS, int64_t config, bool use_pdl); }
 #include "mxfp8_gemm/registry.def"
 #undef MXFP8_FAMILY
 
@@ -21,24 +21,11 @@ namespace mxfp8_bf16_ba { at::Tensor bf16_ba_m16(at::Tensor const& x, at::Tensor
 
 namespace mxfp8_runtime {
 struct LaunchConfig { int64_t tactic, splits, swizzle, sms; };
-thread_local bool use_pdl = false;
-bool pdl_enabled() { return use_pdl; }
-struct PdlScope {
-  bool previous;
-  explicit PdlScope(bool enabled) : previous(use_pdl) { use_pdl = enabled; }
-  ~PdlScope() { use_pdl = previous; }
-};
 WorkspacePool& workspace_pool() { static WorkspacePool pool; return pool; }
 }
 #include "mxfp8_gemm/dispatch_policy.hpp"
 
 namespace mxfp8_runtime {
-inline constexpr int64_t kActiveTactics[] = {
-    775, 781, 784,
-    815, 816, 909, 916,
-    1240, 1242, 1246, 1249, 1250, 1251,
-    1260, 1261, 1262, 1263, 1264, 1265, 1266, 1267, 1268,
-};
 bool valid_tactic(int64_t t) {
   for (int64_t id : kActiveTactics) {
     if (id == t) return true;
@@ -54,19 +41,10 @@ std::vector<int64_t> tactics(bool stream_k_only) {
     if (!stream_k_only || stream_k_tactic(t)) result.push_back(t);
   return result;
 }
-int64_t active_sm_count(c10::DeviceIndex device = -1) {
-  if (device >= 0) {
-    return at::cuda::getDeviceProperties(device)->multiProcessorCount;
-  }
-  if (at::cuda::is_available()) {
-    return at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-  }
-  return default_policy_sm_count;
-}
 std::vector<int64_t> config_values(LaunchConfig c) { return {c.tactic,c.splits,c.swizzle,c.sms}; }
 std::vector<int64_t> selected_config(int64_t m,int64_t n,int64_t k,int64_t sm_count) {
   TORCH_CHECK(sm_count >= 0, "sm_count must be non-negative");
-  int64_t sms = sm_count > 0 ? sm_count : active_sm_count();
+  int64_t sms = sm_count > 0 ? sm_count : mxfp_common::active_sm_count(-1, default_policy_sm_count);
   return config_values(select_config(m,n,k,sms));
 }
 std::string policy_hash() { return policy_sha256; }
@@ -74,7 +52,7 @@ std::string policy_hash() { return policy_sha256; }
 LaunchConfig resolve(at::Tensor const& a, at::Tensor const& b, int64_t tactic, int64_t splits, int64_t swizzle, int64_t sms) {
   TORCH_CHECK(a.dim()==2 && b.dim()==2, "Expected CUDA matrices");
   TORCH_CHECK(a.is_cuda(), "Expected CUDA matrices");
-  int64_t dev_sms = active_sm_count(a.get_device());
+  int64_t dev_sms = mxfp_common::active_sm_count(a.get_device(), default_policy_sm_count);
   int64_t target_sms = sms > 0 ? sms : dev_sms;
   auto config = tactic == -1 ? select_config(a.size(0),b.size(0),a.size(1),target_sms) : LaunchConfig{tactic,splits,swizzle,sms};
   if (tactic == -1 && sms > 0) config.sms = sms;
@@ -82,14 +60,14 @@ LaunchConfig resolve(at::Tensor const& a, at::Tensor const& b, int64_t tactic, i
   return config;
 }
 
-int64_t dispatch_out(MXFP8_ARGS, LaunchConfig c, std::optional<at::Tensor> workspace, bool query) {
+int64_t dispatch_out(MXFP8_ARGS, LaunchConfig c, std::optional<at::Tensor> workspace, bool query, bool use_pdl) {
   mxfp8_common::validate(a,b,sa,sb,out);
   mxfp8_common::validate_scheduler(c.splits,c.swizzle);
   auto t=c.tactic;
-#define CALL(NS) return NS::mm_out(a,b,sa,sb,out,t,c.splits,c.swizzle,workspace,query,c.sms)
+#define CALL(NS) return NS::mm_out(a,b,sa,sb,out,t,c.splits,c.swizzle,workspace,query,c.sms,use_pdl)
   if (t >= 800 && t < 1100) { CALL(mxfp8_release_core); }
 #define MXFP8_FAMILY(NAME, BASE, COUNT, RETURN) \
-  if (t >= BASE && t < BASE + COUNT) { if (!query) mxfp8_##NAME::mm_out(a,b,sa,sb,out,t-BASE); return 0; }
+  if (t >= BASE && t < BASE + COUNT) { if (!query) mxfp8_##NAME::mm_out(a,b,sa,sb,out,t-BASE,use_pdl); return 0; }
 #include "mxfp8_gemm/registry.def"
 #undef MXFP8_FAMILY
   TORCH_CHECK(false, "Unknown MXFP8 tactic: ", t);
@@ -99,31 +77,31 @@ int64_t dispatch_out(MXFP8_ARGS, LaunchConfig c, std::optional<at::Tensor> works
 at::Tensor gemm(at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,at::Tensor const& sb,
                std::optional<at::Tensor> output,std::optional<at::Tensor> workspace,
                int64_t tactic,int64_t splits,int64_t swizzle,int64_t sms,bool enable_pdl) {
-  PdlScope scope(enable_pdl);
   auto c=resolve(a,b,tactic,splits,swizzle,sms);
-  TORCH_CHECK(a.is_cuda(), "Expected CUDA matrices");
   c10::cuda::CUDAGuard guard(a.device());
   auto out=output.has_value()?*output:at::empty({a.size(0),b.size(0)},a.options().dtype(at::kBFloat16));
-  dispatch_out(a,b,sa,sb,out,c,workspace,false);
+  dispatch_out(a,b,sa,sb,out,c,workspace,false,enable_pdl);
   return out;
+}
+std::optional<at::Tensor> allocate_workspace_for(at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,at::Tensor const& sb,
+               at::Tensor const& out, LaunchConfig c) {
+  c10::cuda::CUDAGuard guard(a.device());
+  auto size=dispatch_out(a,b,sa,sb,out,c,std::nullopt,true,false);
+  if (!size) return std::nullopt;
+  return at::zeros({size},a.options().dtype(at::kByte));
 }
 std::optional<at::Tensor> allocate_workspace(at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,at::Tensor const& sb,
                at::Tensor const& out,int64_t tactic,int64_t splits,int64_t swizzle,int64_t sms) {
   auto c=resolve(a,b,tactic,splits,swizzle,sms);
-  TORCH_CHECK(a.is_cuda(), "Expected CUDA matrices");
-  c10::cuda::CUDAGuard guard(a.device());
-  auto size=dispatch_out(a,b,sa,sb,out,c,std::nullopt,true);
-  if (!size) return std::nullopt;
-  return at::zeros({size},a.options().dtype(at::kByte));
+  return allocate_workspace_for(a,b,sa,sb,out,c);
 }
 std::tuple<at::Tensor,std::optional<at::Tensor>,std::vector<int64_t>> prepare(
                at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,at::Tensor const& sb,
                std::optional<at::Tensor> output,int64_t tactic,int64_t splits,int64_t swizzle,int64_t sms) {
   auto c=resolve(a,b,tactic,splits,swizzle,sms);
-  TORCH_CHECK(a.is_cuda(), "Expected CUDA matrices");
   c10::cuda::CUDAGuard guard(a.device());
   auto out=output.has_value()?*output:at::empty({a.size(0),b.size(0)},a.options().dtype(at::kBFloat16));
-  auto workspace=allocate_workspace(a,b,sa,sb,out,c.tactic,c.splits,c.swizzle,c.sms);
+  auto workspace=allocate_workspace_for(a,b,sa,sb,out,c);
   return {out,workspace,config_values(c)};
 }
 at::Tensor gemm_pdl(at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,at::Tensor const& sb) {

@@ -1944,11 +1944,7 @@ def main() -> None:
     split_fused_w1 = (
         None if args.split_w1 == "auto" else args.split_w1 == "fused"
     )
-    grouped_w1_tile = (
-        (-8 if args.tile_n == 0 else args.tile_n)
-        if args.w1_tile_n is None
-        else args.w1_tile_n
-    )
+    grouped_w1_tile = args.tile_n if args.w1_tile_n is None else args.w1_tile_n
     grouped_w2_tile = (
         (-11 if args.tile_n == 0 else args.tile_n)
         if args.w2_tile_n is None

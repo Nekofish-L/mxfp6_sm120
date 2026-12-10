@@ -190,9 +190,18 @@ target_include_directories(mxfp8_torch PRIVATE
   "${CUTLASS_DIR}/tools/util/include")
 target_link_libraries(mxfp8_torch PRIVATE ${TORCH_LIBRARIES})
 target_compile_options(mxfp8_torch PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:-arch=sm_120a;-DCUTLASS_ENABLE_GDC_FOR_SM100=1;--expt-relaxed-constexpr;-O3;
-    -Xcudafe=--diag_suppress=20012;-Xcudafe=--diag_suppress=20013;
-    -Xcudafe=--diag_suppress=20015>)
+  $<$<COMPILE_LANGUAGE:CUDA>:
+      -arch=sm_120a
+      -DCUTLASS_ENABLE_GDC_FOR_SM100=1
+      -DNDEBUG
+      --expt-relaxed-constexpr
+      -O3
+      -Xcompiler=-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.
+      -Xcompiler=-fmacro-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.
+      -Xcudafe=--diag_suppress=20012
+      -Xcudafe=--diag_suppress=20013
+      -Xcudafe=--diag_suppress=20015
+  >)
 set_target_properties(mxfp8_torch PROPERTIES
   CUDA_ARCHITECTURES OFF CUDA_SEPARABLE_COMPILATION OFF
   PREFIX "" OUTPUT_NAME "mxfp8_torch"

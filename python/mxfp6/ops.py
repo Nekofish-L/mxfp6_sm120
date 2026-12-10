@@ -26,6 +26,8 @@ TUNED_NK = frozenset(
 TUNED_M = frozenset((1, 16, 24, 32, 64, 96, 512, 1024, 2048, 4096, 8192))
 _AUTOTUNE_STATE_LOCK = threading.Lock()
 _AUTOTUNE_READY: set[tuple[int, int, int, int, torch.dtype]] = set()
+_SM120_CHECK_LOCK = threading.Lock()
+_VERIFIED_SM120_DEVICES: set[int] = set()
 
 
 def _require_cuda_uint8_contiguous(tensor: torch.Tensor, name: str) -> None:
@@ -39,12 +41,17 @@ def _require_cuda_uint8_contiguous(tensor: torch.Tensor, name: str) -> None:
 
 def _require_sm120(device: torch.device) -> None:
     index = device.index if device.index is not None else torch.cuda.current_device()
+    with _SM120_CHECK_LOCK:
+        if index in _VERIFIED_SM120_DEVICES:
+            return
     capability = torch.cuda.get_device_capability(index)
     if capability != (12, 0):
         raise RuntimeError(
             f"MXFP6 native GEMM requires SM120; device {index} is "
             f"SM{capability[0]}{capability[1]}"
         )
+    with _SM120_CHECK_LOCK:
+        _VERIFIED_SM120_DEVICES.add(index)
 
 
 
@@ -1910,6 +1917,8 @@ def grouped_gemm_w6a8(
     scale_offsets: torch.Tensor,
     *,
     out_dtype: torch.dtype = torch.bfloat16,
+    tile_n: int = 0,
+    use_pdl: bool = False,
 ) -> torch.Tensor:
     """Return native SM120 grouped ``A8 @ W6.T`` for routed MoE rows."""
     out_dtype = _validate_output_dtype(out_dtype)
@@ -1928,19 +1937,15 @@ def grouped_gemm_w6a8(
         weight_scales,
         expert_offsets,
         scale_offsets,
+        tile_n=tile_n,
+        use_pdl=use_pdl,
     )
     return output
 
 
-def gemm_w6a8(
-    a: MXFP8Tensor,
-    b: PackedMXFP6Tensor,
-    alpha: float = 1.0,
-    *,
-    out_dtype: torch.dtype = torch.float16,
-) -> torch.Tensor:
-    """Compute native ``MXFP8(A) @ MXFP6(B).T`` on SM120."""
-    out_dtype = _validate_output_dtype(out_dtype)
+def _validate_w6a8_operands(
+    a: MXFP8Tensor, b: PackedMXFP6Tensor
+) -> None:
     if not isinstance(a, MXFP8Tensor):
         raise TypeError("a must be an MXFP8Tensor instance")
     if not isinstance(b, PackedMXFP6Tensor):
@@ -1958,7 +1963,123 @@ def gemm_w6a8(
     ):
         _require_cuda_uint8_contiguous(tensor, name)
     _require_sm120(a.device)
+
+
+def _validate_float_w6a8_operands(
+    a: torch.Tensor,
+    b: PackedMXFP6Tensor,
+    *,
+    expected_k_multiplier: int = 1,
+) -> tuple[int, int]:
+    rows, k = _validate_float_activation(a)
+    if not isinstance(b, PackedMXFP6Tensor):
+        raise TypeError("b must be a PackedMXFP6Tensor instance")
+    if k != expected_k_multiplier * b.k:
+        raise ValueError(
+            f"a.shape[1] and b.k must match; got {k} and {expected_k_multiplier * b.k}"
+        )
+    if a.device != b.device:
+        raise ValueError("a and b must be on the same CUDA device")
+    _validate_problem(rows, b.rows, b.k)
+    _require_sm120(a.device)
+    return rows, b.k
+
+
+def select_w6a8_config(
+    m: int,
+    n: int,
+    k: int,
+    *,
+    sm_count: int = 0,
+    stream_k: bool | None = None,
+) -> W6A8Config:
+    """Inspect the W6A8 configuration selected by the SM-aware C++ policy."""
+    from .autotune import W6A8Config, is_stream_k_enabled
+
+    if m <= 0 or n <= 0 or k <= 0:
+        raise ValueError(f"m, n, and k must be positive; got {(m, n, k)}")
+    if sm_count < 0:
+        raise ValueError(f"sm_count must be non-negative; got {sm_count}")
     load_library()
+    use_stream_k = is_stream_k_enabled() if stream_k is None else bool(stream_k)
+    config_id, splits, swizzle, raster_order = (
+        torch.ops.mxfp6.w6a8_select_config(m, n, k, sm_count, use_stream_k)
+    )
+    return W6A8Config(
+        config_id=config_id,
+        swizzle=swizzle,
+        raster_order=raster_order,
+        splits=splits,
+    )
+
+
+def select_w6a8_moe_config(
+    total_rows: int,
+    num_experts: int,
+    n: int,
+    k: int,
+    *,
+    sm_count: int = 0,
+) -> int:
+    """Inspect the W6A8 grouped MoE config ID selected by the C++ policy."""
+    if total_rows <= 0 or num_experts <= 0 or n <= 0 or k <= 0:
+        raise ValueError(
+            "total_rows, num_experts, n, and k must be positive; "
+            f"got {(total_rows, num_experts, n, k)}"
+        )
+    if sm_count < 0:
+        raise ValueError(f"sm_count must be non-negative; got {sm_count}")
+    load_library()
+    return int(
+        torch.ops.mxfp6.w6a8_moe_select_config(
+            total_rows, num_experts, n, k, sm_count
+        )
+    )
+
+
+def available_w6a8_configs(*, stream_k_only: bool = False) -> tuple[int, ...]:
+    """Return available AOT-compiled W6A8 config IDs."""
+    from .autotune import KERNEL_NAMES, STREAM_K_CONFIG_IDS
+
+    if stream_k_only:
+        return tuple(sorted(STREAM_K_CONFIG_IDS))
+    return tuple(range(len(KERNEL_NAMES)))
+
+
+def gemm_w6a8(
+    a: MXFP8Tensor,
+    b: PackedMXFP6Tensor,
+    alpha: float = 1.0,
+    *,
+    out_dtype: torch.dtype = torch.float16,
+    config: W6A8Config | None = None,
+    use_pdl: bool = False,
+) -> torch.Tensor:
+    """Compute native ``MXFP8(A) @ MXFP6(B).T`` on SM120."""
+    out_dtype = _validate_output_dtype(out_dtype)
+    _validate_w6a8_operands(a, b)
+    load_library()
+    if config is not None:
+        from .autotune import W6A8Config
+
+        if not isinstance(config, W6A8Config):
+            raise TypeError("config must be a W6A8Config instance")
+        return torch.ops.mxfp6.gemm_w6a8_config(
+            a.values,
+            b.values,
+            a.scales,
+            b.scales,
+            a.rows,
+            b.rows,
+            a.k,
+            alpha,
+            config.config_id,
+            config.swizzle,
+            config.raster_order,
+            out_dtype,
+            config.splits,
+            use_pdl,
+        )
     if _needs_w6a8_autotune(a.device, a.rows, b.rows, a.k, out_dtype):
         _ensure_w6a8_autotuned(
             a.values,
@@ -1980,6 +2101,7 @@ def gemm_w6a8(
         a.k,
         alpha,
         out_dtype,
+        use_pdl,
     )
 
 
@@ -1996,15 +2118,7 @@ def gemm_from_float(
     the current CUDA stream with programmatic dependent launch enabled.
     """
     out_dtype = _validate_output_dtype(out_dtype)
-    rows, k = _validate_float_activation(a)
-    if not isinstance(b, PackedMXFP6Tensor):
-        raise TypeError("b must be a PackedMXFP6Tensor instance")
-    if k != b.k:
-        raise ValueError(f"a.shape[1] and b.k must match; got {k} and {b.k}")
-    if a.device != b.device:
-        raise ValueError("a and b must be on the same CUDA device")
-    _validate_problem(rows, b.rows, k)
-    _require_sm120(a.device)
+    rows, k = _validate_float_w6a8_operands(a, b)
     load_library()
     if _needs_w6a8_autotune(a.device, rows, b.rows, k, out_dtype):
         # Quantize only once for candidate selection. Quantization is outside
@@ -2037,26 +2151,22 @@ def autotune_w6a8(
 
     This explicit entry is useful during model warmup. Ordinary unknown-shape
     calls invoke the same tuner automatically unless deployment uses
-    ``MXFP6_AUTOTUNE=cache_only``. In normal tuning mode, checked-in exact
-    shapes keep deterministic dispatch unless ``force=True``; cache-only mode
-    also checks those shapes for a persistent override.
+    ``MXFP6_AUTOTUNE=cache_only``. In normal tuning mode, SM-aware static
+    policy shapes keep deterministic dispatch unless ``force=True``; cache-only
+    mode also checks those shapes for a persistent override.
     """
     out_dtype = _validate_output_dtype(out_dtype)
     if not isinstance(b, PackedMXFP6Tensor):
         raise TypeError("b must be a PackedMXFP6Tensor instance")
     if isinstance(a, torch.Tensor):
-        rows, k = _validate_float_activation(a)
-        if k != b.k or a.device != b.device:
-            raise ValueError("a and b must have matching K and CUDA device")
-        _validate_problem(rows, b.rows, k)
+        _validate_float_w6a8_operands(a, b)
+        load_library()
         a = quantize_mxfp8(a)
-    elif not isinstance(a, MXFP8Tensor):
+    elif isinstance(a, MXFP8Tensor):
+        _validate_w6a8_operands(a, b)
+        load_library()
+    else:
         raise TypeError("a must be an FP16/BF16 Tensor or MXFP8Tensor")
-    if a.k != b.k or a.device != b.device:
-        raise ValueError("a and b must have matching K and CUDA device")
-    _validate_problem(a.rows, b.rows, a.k)
-    _require_sm120(a.device)
-    load_library()
     if not force and is_tuned_shape(a.rows, b.rows, a.k):
         from .autotune import (
             is_autotune_cache_only,
@@ -2106,11 +2216,7 @@ def warmup_w6a8(
 
     config = None
     if isinstance(a, torch.Tensor):
-        rows, k = _validate_float_activation(a)
-        if k != b.k or a.device != b.device:
-            raise ValueError("a and b must have matching K and CUDA device")
-        _validate_problem(rows, b.rows, k)
-        _require_sm120(a.device)
+        _validate_float_w6a8_operands(a, b)
         load_library()
         if autotune:
             config = autotune_w6a8(a, b, out_dtype=out_dtype, force=force)
@@ -2120,10 +2226,7 @@ def warmup_w6a8(
             )
         device = a.device
     elif isinstance(a, MXFP8Tensor):
-        if a.k != b.k or a.device != b.device:
-            raise ValueError("a and b must have matching K and CUDA device")
-        _validate_problem(a.rows, b.rows, a.k)
-        _require_sm120(a.device)
+        _validate_w6a8_operands(a, b)
         load_library()
         if autotune:
             config = autotune_w6a8(a, b, out_dtype=out_dtype, force=force)
@@ -2153,6 +2256,7 @@ def gemm(
     alpha: float = 1.0,
     *,
     out_dtype: torch.dtype = torch.float16,
+    use_pdl: bool = False,
 ) -> torch.Tensor:
     """Compute ``A @ B.T`` with packed MXFP6 weights and MXFP8 activations.
 
@@ -2169,13 +2273,13 @@ def gemm(
     if isinstance(a, MXFP8Tensor):
         if not isinstance(b, PackedMXFP6Tensor):
             raise TypeError("MXFP8 activation requires a PackedMXFP6Tensor weight")
-        return gemm_w6a8(a, b, alpha, out_dtype=out_dtype)
+        return gemm_w6a8(a, b, alpha, out_dtype=out_dtype, use_pdl=use_pdl)
 
     raise TypeError("a must be an FP16/BF16 Tensor or MXFP8Tensor")
 
 
 def is_tuned_shape(m: int, n: int, k: int) -> bool:
-    """Return whether a problem has an exact target-shape override."""
+    """Return whether a problem matches the target shape set exempt from auto-tuning."""
     if m in TUNED_M and (n, k) in TUNED_NK:
         return True
     return m in (40, 48) and (n, k) == (5120, 3072)
@@ -2202,7 +2306,12 @@ def silu_and_mul_mxfp8(input: torch.Tensor) -> MXFP8Tensor:
     _require_sm120(input.device)
     load_library()
     values, scales = torch.ops.mxfp6.silu_and_mul_mxfp8(input)
-    return MXFP8Tensor(values=values, scales=scales, rows=input.shape[0], k=input.shape[1]//2)
+    return MXFP8Tensor(
+        values=values,
+        scales=scales,
+        rows=input.shape[0],
+        k=input.shape[1] // 2,
+    )
 
 
 def gemm_from_swiglu(
@@ -2219,22 +2328,32 @@ def gemm_from_swiglu(
     point does not run a second activation quantizer or perform a collective.
     """
     out_dtype = _validate_output_dtype(out_dtype)
-    rows, twice_k = _validate_float_activation(a)
-    if not isinstance(b, PackedMXFP6Tensor):
-        raise TypeError("b must be a PackedMXFP6Tensor instance")
-    if twice_k != 2*b.k or a.device != b.device:
-        raise ValueError("SwiGLU input must match weight device and have 2K columns")
-    _validate_problem(rows, b.rows, b.k)
-    _require_sm120(a.device)
+    _validate_float_w6a8_operands(a, b, expected_k_multiplier=2)
     load_library()
-    return torch.ops.mxfp6.gemm_from_swiglu(a,b.values,b.scales,b.rows,alpha,out_dtype)
+    return torch.ops.mxfp6.gemm_from_swiglu(
+        a, b.values, b.scales, b.rows, alpha, out_dtype
+    )
 
 
-def gemm_from_gdn(core, gate, norm_weight, weight, weight_scale, eps=1.e-6):
+def gemm_from_gdn(core, gate, norm_weight, weight, weight_scale, eps=1.0e-6):
     """Native TP2 GDN gated norm/MXFP8 producer and PDL output projection."""
     from .gdn import gated_norm_mxfp8
 
+    if core.ndim != 3:
+        raise ValueError(
+            f"core must have shape [M,24,128]; got {tuple(core.shape)}"
+        )
     load_library()
     q, scales = gated_norm_mxfp8(core, gate, norm_weight, eps)
-    return torch.ops.mxfp6.gemm_w6a8_pdl(q, weight, scales, weight_scale,
-        core.shape[0], weight.shape[0], 3072, 1.0, core.dtype)
+    return torch.ops.mxfp6.gemm_w6a8(
+        q,
+        weight,
+        scales,
+        weight_scale,
+        core.shape[0],
+        weight.shape[0],
+        core.shape[1] * core.shape[2],
+        1.0,
+        core.dtype,
+        True,
+    )

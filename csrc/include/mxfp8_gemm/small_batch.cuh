@@ -1,5 +1,6 @@
 #pragma once
-#include "mxfp8_gemm/pdl.cuh"
+#include "mxfp_common/launch_utils.cuh"
+#include "mxfp_common/pdl.cuh"
 // Unified decode kernel: TMA values, cp.async scales, register-sourced CuTe MMA.
 // BM indexes weight rows, BN indexes activation rows (operands are transposed).
 // WarpK partitions each K slab inside the CTA; partial sums remain FP32 until
@@ -14,7 +15,6 @@
 #include "cute/arch/copy_sm90_tma.hpp"
 #include "cutlass/cuda_host_adapter.hpp"
 #include "cutlass/arch/barrier.h"
-#include "mxfp8_gemm/validation.hpp"
 
 namespace mxfp8_small_batch {
 using Mma = cute::SM120::BLOCKSCALED::SM120_16x8x32_TN_VS<
@@ -74,7 +74,7 @@ __global__ __launch_bounds__(Warps*32) void gemm(
   int wm=(warp%WarpM)*16,wn=(warp/WarpM)*8;
   int row=lane/4;
   float accum[TM][TN][4]={};
-  mxfp8_runtime::dependent_prologue(pdl);
+  mxfp_common::dependent_prologue(pdl);
 #pragma unroll
   for(int s=0;s<Stages-1;++s)
     prefetch<BM,BN,BK,Warps>(storage+s*StageBytes,sa,sb,pm,pn,s*BK,m,n,k,&ma,&mb,barriers+s);
@@ -206,30 +206,20 @@ __global__ __launch_bounds__(Warps*32) void gemm(
 
 template<int BM,int BN,int BK,int Stages,int WarpM,int Warps,int WarpK=1>
 void launch(at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,
-            at::Tensor const& sb,at::Tensor const& out) {
+            at::Tensor const& sb,at::Tensor const& out,bool pdl) {
   int m=b.size(0),n=a.size(0),k=a.size(1);
   constexpr int Bytes=(((BM+BN)*(BK+BK/32)+1023)/1024*1024)*Stages;
   auto fn=gemm<BM,BN,BK,Stages,WarpM,Warps,WarpK>;
-  if constexpr(Bytes>=48*1024) {
-    auto err=cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,Bytes);
-    TORCH_CHECK(err==cudaSuccess,cudaGetErrorString(err));
-  }
-  auto descriptor=[&](void* ptr,int rows,int tile_rows) {
-    CUtensorMap map{};
-    uint64_t dimensions[3]={128,uint64_t(rows),uint64_t(k/128)}, strides[2]={uint64_t(k),128};
-    uint32_t box[3]={128,uint32_t(tile_rows),BK/128}, element_strides[3]={1,1,1};
-    CUresult status=CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
-      &map,CU_TENSOR_MAP_DATA_TYPE_UINT8,3,ptr,dimensions,strides,box,element_strides,
-      CU_TENSOR_MAP_INTERLEAVE_NONE,CU_TENSOR_MAP_SWIZZLE_128B,
-      CU_TENSOR_MAP_L2_PROMOTION_L2_128B,CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-    TORCH_CHECK(status==CUDA_SUCCESS,"TMA descriptor failed: ",int(status));
-    return map;
-  };
-  auto ma=descriptor(b.data_ptr(),m,BM);
-  auto mb=descriptor(a.data_ptr(),n,BN);
+  struct SmemTag {};
+  mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, a.get_device());
+  auto ma=mxfp_common::make_tma_map_3d_fp8(
+      b.data_ptr(), m, k, BM, BK,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "MXFP8 small_batch TMA");
+  auto mb=mxfp_common::make_tma_map_3d_fp8(
+      a.data_ptr(), n, k, BN, BK,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_128B, "MXFP8 small_batch TMA");
   auto stream=at::cuda::getCurrentCUDAStream(a.get_device());
-  bool pdl=mxfp8_runtime::pdl_enabled();
-  auto err=mxfp8_runtime::launch_dependent_kernel(
+  auto err=mxfp_common::launch_dependent_kernel(
     pdl,fn,dim3((n+BN-1)/BN,(m+BM-1)/BM),Warps*32,Bytes,stream,
 
     static_cast<const uint8_t*>(sb.data_ptr()),
@@ -240,10 +230,9 @@ void launch(at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,
 
 // One runtime-K implementation; tile and pipeline parameters only.
 void mm_out(at::Tensor const& a,at::Tensor const& b,at::Tensor const& sa,
-            at::Tensor const& sb,at::Tensor const& out,int64_t config) {
-  mxfp8_common::validate(a,b,sa,sb,out);
-  c10::cuda::CUDAGuard guard(a.device());
-#define RUN(ID,BM,BN,BK,S,WM,W,WK) case ID:launch<BM,BN,BK,S,WM,W,WK>(a,b,sa,sb,out);break
+            at::Tensor const& sb,at::Tensor const& out,int64_t config,
+            bool use_pdl) {
+#define RUN(ID,BM,BN,BK,S,WM,W,WK) case ID:launch<BM,BN,BK,S,WM,W,WK>(a,b,sa,sb,out,use_pdl);break
   switch(config) {
     RUN(0,16,8,512,3,1,4,4);
     RUN(2,64,8,256,2,2,2,1);

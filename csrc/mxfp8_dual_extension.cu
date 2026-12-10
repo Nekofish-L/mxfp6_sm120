@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include <ATen/ATen.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -43,10 +44,8 @@ void gemm_out(DUAL_ARGS) {
   for(auto const& t:{hi,weight,s_hi,s_weight,res,s_res})
     TORCH_CHECK(!out.is_alias_of(t),"Output must not alias inputs");
   c10::cuda::CUDAGuard guard(hi.device());
-  cudaDeviceProp props{};
-  auto err=cudaGetDeviceProperties(&props,hi.get_device());
-  TORCH_CHECK(err==cudaSuccess,"cudaGetDeviceProperties failed: ",cudaGetErrorString(err));
-  TORCH_CHECK(props.major==12 && props.minor==0,"Requires SM120a");
+  auto const* props = at::cuda::getDeviceProperties(hi.get_device());
+  TORCH_CHECK(props->major == 12 && props->minor == 0, "Requires SM120a");
   if (m>32) mxfp8_dual_pipereg::gemm_out(DUAL_CALL);
   else mxfp8_dual_small::gemm_out(DUAL_CALL);
 }

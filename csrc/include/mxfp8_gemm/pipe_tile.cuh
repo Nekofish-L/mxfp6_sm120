@@ -1,5 +1,6 @@
 #pragma once
-#include "mxfp8_gemm/pdl.cuh"
+#include "mxfp_common/launch_utils.cuh"
+#include "mxfp_common/pdl.cuh"
 // High-throughput 8-warp (and 4-warp) SM120 MXFP8 GEMM family (`pipe_tile`).
 // Covers 256x128, 128x256, 128x128, 64x128, 128x64, 64x64, and 32x128 tiles
 // with BK=128 TMA swizzled loads, zero register spills, software-pipelined
@@ -16,7 +17,6 @@
 #include "cute/arch/copy_sm90_tma.hpp"
 #include "cutlass/arch/barrier.h"
 #include "cutlass/cuda_host_adapter.hpp"
-#include "mxfp8_gemm/validation.hpp"
 
 namespace mxfp8_pipe_tile {
 
@@ -161,7 +161,7 @@ void gemm(
   }
   __syncthreads();
 
-  mxfp8_runtime::dependent_prologue(pdl);
+  mxfp_common::dependent_prologue(pdl);
 
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
@@ -410,27 +410,11 @@ void gemm(
 #endif
 }
 
-template <bool L256B>
-CUtensorMap make_tma_map128(void* ptr, int rows, int k, int tile_rows) {
-  CUtensorMap map{};
-  uint64_t dims[3] = {128, uint64_t(rows), uint64_t(k / 128)};
-  uint64_t strides[2] = {uint64_t(k), 128};
-  uint32_t box[3] = {128, uint32_t(tile_rows), 1};
-  uint32_t est[3] = {1, 1, 1};
-  auto promo = L256B ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
-  CUresult st = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
-      &map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, ptr, dims, strides, box, est,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-      promo, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  TORCH_CHECK(st == CUDA_SUCCESS, "TMA descriptor failed: ", int(st));
-  return map;
-}
-
 template <int BM, int BN, int Stages, int WarpM, int WarpN,
           int GroupSize, bool AlongM, bool Persistent, bool TmaScales,
           int CacheHintMode = 0>
 void launch(at::Tensor const& a, at::Tensor const& b, at::Tensor const& sa,
-            at::Tensor const& sb, at::Tensor const& out) {
+            at::Tensor const& sb, at::Tensor const& out, bool pdl) {
   int m = a.size(0), n = b.size(0), k = a.size(1);
   constexpr int SfABlocks = (BM + 127) / 128;
   constexpr int SfBBlocks = (BN + 127) / 128;
@@ -439,18 +423,23 @@ void launch(at::Tensor const& a, at::Tensor const& b, at::Tensor const& sa,
   constexpr int Bytes = StageBytes * Stages;
   static_assert(Bytes <= 99 * 1024, "pipe_tile exceeds SM120 99 KiB smem limit");
   auto fn = gemm<BM, BN, Stages, WarpM, WarpN, GroupSize, AlongM, Persistent, TmaScales, CacheHintMode>;
-  if constexpr (Bytes >= 48 * 1024) {
-    auto err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-    TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
-  }
-  auto ma = make_tma_map128<TmaScales>(a.data_ptr(), m, k, BM);
-  auto mb = make_tma_map128<TmaScales>(b.data_ptr(), n, k, BN);
+  struct SmemTag {};
+  mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, a.get_device());
+  constexpr auto promo = TmaScales
+      ? CU_TENSOR_MAP_L2_PROMOTION_L2_256B
+      : CU_TENSOR_MAP_L2_PROMOTION_L2_128B;
+  auto ma = mxfp_common::make_tma_map_3d_fp8(
+      a.data_ptr(), m, k, BM, 128, promo, "MXFP8 pipe_tile TMA");
+  auto mb = mxfp_common::make_tma_map_3d_fp8(
+      b.data_ptr(), n, k, BN, 128, promo, "MXFP8 pipe_tile TMA");
   int total_tiles = ((m + BM - 1) / BM) * ((n + BN - 1) / BN);
-  int sms = at::cuda::getDeviceProperties(a.get_device())->multiProcessorCount;
-  int grid = Persistent ? min(total_tiles, sms) : total_tiles;
+  int grid = total_tiles;
+  if constexpr (Persistent) {
+    int sms = mxfp_common::active_sm_count(a.get_device());
+    grid = min(total_tiles, sms);
+  }
   auto stream = at::cuda::getCurrentCUDAStream(a.get_device());
-  bool pdl = mxfp8_runtime::pdl_enabled();
-  auto err = mxfp8_runtime::launch_dependent_kernel(
+  auto err = mxfp_common::launch_dependent_kernel(
       pdl, fn, dim3(grid), WarpM * WarpN * 32, Bytes, stream,
       reinterpret_cast<const uint8_t*>(sa.data_ptr()),
       reinterpret_cast<const uint8_t*>(sb.data_ptr()),
@@ -460,11 +449,10 @@ void launch(at::Tensor const& a, at::Tensor const& b, at::Tensor const& sa,
 }
 
 void mm_out(at::Tensor const& a, at::Tensor const& b, at::Tensor const& sa,
-            at::Tensor const& sb, at::Tensor const& out, int64_t config) {
-  mxfp8_common::validate(a, b, sa, sb, out);
-  c10::cuda::CUDAGuard guard(a.device());
+            at::Tensor const& sb, at::Tensor const& out, int64_t config,
+            bool use_pdl) {
 #define RUN(ID, BM, BN, S, WM, WN, G, AM, P, TS, H) \
-  case ID: launch<BM, BN, S, WM, WN, G, AM, P, TS, H>(a, b, sa, sb, out); break
+  case ID: launch<BM, BN, S, WM, WN, G, AM, P, TS, H>(a, b, sa, sb, out, use_pdl); break
   switch (config) {
     // 0: 256x128x128 s2 (96 KiB, 0 spills) — tall / large-M compute king
     RUN(0,  256, 128, 2, 4, 2, 8, false, false, false, 0);

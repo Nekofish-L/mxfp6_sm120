@@ -87,3 +87,75 @@ def test_w6a8_all_18_configs_and_policy_correctness(out_dtype, shape):
         )
         assert out.dtype == out_dtype
         torch.testing.assert_close(out, ref, rtol=1e-2, atol=0.5)
+
+
+def test_w6a8_select_config_sm_count_and_python_wrapper():
+    """sm_count=0 must resolve to active GPU SMs and match Python wrapper."""
+    mxfp6.load_library()
+    active_sms = torch.cuda.get_device_properties(0).multi_processor_count
+    for m, n, k in ((1, 5120, 3072), (64, 5120, 3072), (512, 7168, 5120)):
+        default_cfg = tuple(torch.ops.mxfp6.w6a8_select_config(m, n, k, 0, True))
+        explicit_cfg = tuple(torch.ops.mxfp6.w6a8_select_config(m, n, k, active_sms, True))
+        assert default_cfg == explicit_cfg
+        py_cfg = mxfp6.select_w6a8_config(m, n, k, stream_k=True)
+        assert (py_cfg.config_id, py_cfg.splits, py_cfg.swizzle, py_cfg.raster_order) == default_cfg
+
+    with pytest.raises(RuntimeError, match="sm_count must be non-negative"):
+        torch.ops.mxfp6.w6a8_select_config(16, 5120, 3072, -1, True)
+    with pytest.raises(ValueError, match="sm_count must be non-negative"):
+        mxfp6.select_w6a8_config(16, 5120, 3072, sm_count=-1)
+
+
+def test_w6a8_splits_config_override_and_entry_options():
+    """Explicit splits, overrides, and Python config/use_pdl kwargs must work."""
+    mxfp6.load_library()
+    m, n, k = 129, 512, 1024
+    torch.manual_seed(120)
+    a_f = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 0.5
+    b_f = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.5
+    qa = mxfp6.quantize_mxfp8(a_f)
+    wb = mxfp6.quantize_mxfp6(b_f)
+    ref = mxfp6.gemm_w6a8(
+        qa, wb, out_dtype=torch.bfloat16, config=mxfp6.W6A8Config(15, 1, 0)
+    )
+
+    for cid in (16, 17):
+        out = mxfp6.gemm_w6a8(
+            qa, wb, out_dtype=torch.bfloat16,
+            config=mxfp6.W6A8Config(cid, 1, 0, splits=2), use_pdl=True,
+        )
+        torch.testing.assert_close(out, ref, rtol=1e-2, atol=0.5)
+
+    assert mxfp6.available_w6a8_configs() == tuple(range(18))
+    assert mxfp6.available_w6a8_configs(stream_k_only=True) == (16, 17)
+
+    try:
+        torch.ops.mxfp6.set_w6a8_config(
+            qa.values, m, n, k, 16, 1, 0, torch.bfloat16, 2
+        )
+        overridden = mxfp6.gemm_w6a8(qa, wb, out_dtype=torch.bfloat16, use_pdl=True)
+        torch.testing.assert_close(overridden, ref, rtol=1e-2, atol=0.5)
+        pdl_gemm = mxfp6.gemm(qa, wb, out_dtype=torch.bfloat16, use_pdl=True)
+        torch.testing.assert_close(pdl_gemm, ref, rtol=1e-2, atol=0.5)
+    finally:
+        torch.ops.mxfp6.set_w6a8_config(
+            qa.values, m, n, k, -1, 1, 0, torch.bfloat16, 1
+        )
+
+    with pytest.raises(RuntimeError, match="splits must be positive"):
+        torch.ops.mxfp6.gemm_w6a8_config(
+            qa.values, wb.values, qa.scales, wb.scales, m, n, k, 1.0,
+            16, 1, 0, torch.bfloat16, 0
+        )
+
+
+def test_w6a8_autotune_skips_redundant_swizzle_sweep():
+    """Custom TMA kernels (0..13) ignore swizzle/raster and must only be probed once."""
+    from mxfp6 import autotune
+
+    coarse, kernel_ids = autotune._candidate_configs(16, 2048)
+    counts = {kid: sum(1 for c in coarse if c.config_id == kid) for kid in kernel_ids}
+    for kid in kernel_ids:
+        expected = len(autotune.SWIZZLES) if kid in autotune.CUTLASS_CONFIG_IDS else 1
+        assert counts[kid] == expected
+

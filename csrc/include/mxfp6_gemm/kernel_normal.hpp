@@ -9,87 +9,10 @@ template <class TileM_, class TileN_, class TileK_, class MainloopSchedule_,
           class ElementPairA_ = mxfp6_gemm::ElementPairA8,
           class ElementPairB_ = mxfp6_gemm::ElementPairW6,
           class ElementD_ = cutlass::half_t>
-struct KernelConfig {
-  using ElementPairA = ElementPairA_;
-  using ElementPairB = ElementPairB_;
-  using ElementA = typename ElementPairA::DataType;
-  using ElementB = typename ElementPairB::DataType;
-  using ElementSF = typename ElementPairA::ScaleFactorType;
-  using ElementC = void;
-  using ElementD = ElementD_;
-  using ElementAccumulator = float;
-  using ElementCompute = float;
-
-  using LayoutA = cutlass::layout::RowMajor;
-  using LayoutB = cutlass::layout::ColumnMajor;
-  using LayoutC = cutlass::layout::RowMajor;
-  using LayoutD = cutlass::layout::RowMajor;
-
-  static constexpr int AlignmentA = 128;
-  static constexpr int AlignmentB = 128;
-  static constexpr int AlignmentC = 0;
-  static constexpr int AlignmentD =
-      128 / cutlass::sizeof_bits<ElementD>::value;
-
-  using ArchTag = cutlass::arch::Sm120;
-  using OperatorClass = cutlass::arch::OpClassBlockScaledTensorOp;
-  using TileShape = cute::Shape<TileM_, TileN_, TileK_>;
-  using ClusterShape = cute::Shape<cute::_1, cute::_1, cute::_1>;
-
-  using CollectiveEpilogue = typename cutlass::epilogue::collective::CollectiveBuilder<
-      ArchTag,
-      OperatorClass,
-      TileShape,
-      ClusterShape,
-      cutlass::epilogue::collective::EpilogueTileAuto,
-      ElementAccumulator,
-      ElementCompute,
-      ElementC,
-      LayoutC,
-      AlignmentC,
-      ElementD,
-      LayoutD,
-      AlignmentD,
-      cutlass::epilogue::collective::EpilogueScheduleAuto>::CollectiveOp;
-
-  using CollectiveMainloop = typename cutlass::gemm::collective::CollectiveBuilder<
-      ArchTag,
-      OperatorClass,
-      ElementPairA,
-      LayoutA,
-      AlignmentA,
-      ElementPairB,
-      LayoutB,
-      AlignmentB,
-      ElementAccumulator,
-      TileShape,
-      ClusterShape,
-      cute::conditional_t<
-          cute::is_void_v<StageCount_>,
-          cutlass::gemm::collective::StageCountAutoCarveout<
-              static_cast<int>(sizeof(typename CollectiveEpilogue::SharedStorage))>,
-          StageCount_>,
-      MainloopSchedule_>::CollectiveOp;
-
-  using GemmKernel = cutlass::gemm::kernel::GemmUniversal<
-      cute::Shape<int, int, int, int>,
-      CollectiveMainloop,
-      CollectiveEpilogue,
-      TileScheduler_>;
-  using Gemm = cutlass::gemm::device::GemmUniversalAdapter<GemmKernel>;
-  using StrideA = typename GemmKernel::StrideA;
-  using StrideB = typename GemmKernel::StrideB;
-  using StrideC = typename GemmKernel::StrideC;
-  using StrideD = typename GemmKernel::StrideD;
-  using BlockScaledConfig = typename CollectiveMainloop::Sm1xxBlkScaledConfig;
-  static constexpr bool IsStreamK =
-      cute::is_same_v<TileScheduler_, cutlass::gemm::StreamKScheduler>;
-
-  template <class NewElementD>
-  using RebindOutput = KernelConfig<
-      TileM_, TileN_, TileK_, MainloopSchedule_, TileScheduler_, StageCount_,
-      ElementPairA_, ElementPairB_, NewElementD>;
-};
+using KernelConfig = mxfp6_gemm::detail::BlockScaledKernelConfig<
+    TileM_, TileN_, TileK_, cutlass::layout::RowMajor, MainloopSchedule_,
+    cutlass::epilogue::collective::EpilogueTileAuto,
+    TileScheduler_, StageCount_, ElementPairA_, ElementPairB_, ElementD_>;
 
 // Mixed W6A8 path: packed E3M2 persistent weights with E4M3 activations.
 // Pruned to the 3 non-dominated normal-orientation kernels (+ StaticCooperative

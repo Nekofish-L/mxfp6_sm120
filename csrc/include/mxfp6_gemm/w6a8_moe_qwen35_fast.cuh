@@ -35,6 +35,7 @@
 #include "cutlass/arch/grid_dependency_control.h"
 #include "cutlass/cuda_host_adapter.hpp"
 #include "mxfp6_gemm/w6a8_moe_qwen35_fast_launch.hpp"
+#include "mxfp_common/launch_utils.cuh"
 #include "mxfp_common/pdl.cuh"
 
 namespace mxfp6_w6a8_qwen35_fast {
@@ -152,23 +153,10 @@ __device__ __forceinline__ float load_gate_val(void const* gate, int gate_type, 
 }
 
 // Per-(device, stream) zero-initialized atomic counter for router_quant_fast.
-struct StreamKey {
-  int device;
-  uintptr_t stream;
-  bool operator==(StreamKey const& o) const {
-    return device == o.device && stream == o.stream;
-  }
-};
-struct StreamKeyHash {
-  size_t operator()(StreamKey const& k) const {
-    return std::hash<int>{}(k.device) ^ (std::hash<uintptr_t>{}(k.stream) << 1);
-  }
-};
-
 inline int32_t* get_router_counter(int device_index, cudaStream_t stream) {
   static std::mutex mu;
-  static std::unordered_map<StreamKey, at::Tensor, StreamKeyHash> pool;
-  StreamKey key{device_index, reinterpret_cast<uintptr_t>(stream)};
+  static std::unordered_map<mxfp_common::StreamKey, at::Tensor, mxfp_common::StreamKeyHash> pool;
+  mxfp_common::StreamKey key{device_index, reinterpret_cast<uintptr_t>(stream)};
   std::lock_guard<std::mutex> lock(mu);
   auto& t = pool[key];
   if (!t.defined()) {
@@ -178,17 +166,9 @@ inline int32_t* get_router_counter(int device_index, cudaStream_t stream) {
 }
 
 inline CUtensorMap make_fp6_tma_3d(void* ptr, int64_t rows, int k, int box_rows, int box_k) {
-  CUtensorMap map{};
-  uint64_t dims[3] = {128, uint64_t(rows), uint64_t(k / 128)};
-  uint64_t strides[2] = {uint64_t(k) * 3 / 4, 96};
-  uint32_t box[3] = {128, uint32_t(box_rows), uint32_t(box_k / 128)};
-  uint32_t est[3] = {1, 1, 1};
-  CUresult st = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
-      &map, CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B, 3, ptr, dims, strides, box, est,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-      CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  TORCH_CHECK(st == CUDA_SUCCESS, "Qwen3.5 fast FP6 TMA descriptor failed: ", int(st));
-  return map;
+  return mxfp_common::make_tma_map_3d_fp6(
+      ptr, rows, k, box_rows, box_k,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_256B, "Qwen3.5 fast FP6 TMA");
 }
 
 // ============================================================================

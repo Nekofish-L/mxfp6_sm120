@@ -37,6 +37,7 @@
 #include "cute/arch/copy_sm90_tma.hpp"
 #include "cutlass/arch/barrier.h"
 #include "cutlass/cuda_host_adapter.hpp"
+#include "mxfp_common/launch_utils.cuh"
 #include "mxfp_common/pdl.cuh"
 
 namespace mxfp6_w6a8_moe_grouped {
@@ -54,25 +55,11 @@ struct MoeTileWorkspace {
   at::Tensor tile_map;
 };
 
-struct StreamKey {
-  int device;
-  uintptr_t stream;
-  bool operator==(StreamKey const& o) const {
-    return device == o.device && stream == o.stream;
-  }
-};
-
-struct StreamKeyHash {
-  size_t operator()(StreamKey const& k) const {
-    return std::hash<int>{}(k.device) ^ (std::hash<uintptr_t>{}(k.stream) << 1);
-  }
-};
-
 inline std::pair<int32_t*, MoeTileEntry*> get_tile_workspace(
     int device_index, cudaStream_t stream, int64_t max_tiles) {
   static std::mutex mu;
-  static std::unordered_map<StreamKey, MoeTileWorkspace, StreamKeyHash> pool;
-  StreamKey key{device_index, reinterpret_cast<uintptr_t>(stream)};
+  static std::unordered_map<mxfp_common::StreamKey, MoeTileWorkspace, mxfp_common::StreamKeyHash> pool;
+  mxfp_common::StreamKey key{device_index, reinterpret_cast<uintptr_t>(stream)};
   std::lock_guard<std::mutex> lock(mu);
   auto& ws = pool[key];
   auto opts = at::TensorOptions().device(at::kCUDA, device_index);
@@ -1316,32 +1303,16 @@ void moe_pt_gemm(
 
 inline CUtensorMap make_moe_tma_map_fp6(
     void* ptr, int64_t total_w_rows, int k, int tile_rows, int bk) {
-  CUtensorMap map{};
-  uint64_t dims[3] = {128, uint64_t(total_w_rows), uint64_t(k / 128)};
-  uint64_t strides[2] = {uint64_t(k) * 3 / 4, 96};
-  uint32_t box[3] = {128, uint32_t(tile_rows), uint32_t(bk / 128)};
-  uint32_t est[3] = {1, 1, 1};
-  CUresult st = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
-      &map, CU_TENSOR_MAP_DATA_TYPE_16U6_ALIGN16B, 3, ptr, dims, strides, box, est,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-      CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  TORCH_CHECK(st == CUDA_SUCCESS, "MoE W6A8 FP6 TMA descriptor failed: ", int(st));
-  return map;
+  return mxfp_common::make_tma_map_3d_fp6(
+      ptr, total_w_rows, k, tile_rows, bk,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_256B, "MoE W6A8 FP6 TMA");
 }
 
 inline CUtensorMap make_moe_tma_map_fp8(
     void* ptr, int64_t total_a_rows, int k, int tile_rows, int bk) {
-  CUtensorMap map{};
-  uint64_t dims[3] = {128, uint64_t(total_a_rows), uint64_t(k / 128)};
-  uint64_t strides[2] = {uint64_t(k), 128};
-  uint32_t box[3] = {128, uint32_t(tile_rows), uint32_t(bk / 128)};
-  uint32_t est[3] = {1, 1, 1};
-  CUresult st = CUTLASS_CUDA_DRIVER_WRAPPER_CALL(cuTensorMapEncodeTiled)(
-      &map, CU_TENSOR_MAP_DATA_TYPE_UINT8, 3, ptr, dims, strides, box, est,
-      CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B,
-      CU_TENSOR_MAP_L2_PROMOTION_L2_256B, CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
-  TORCH_CHECK(st == CUDA_SUCCESS, "MoE W6A8 FP8 TMA descriptor failed: ", int(st));
-  return map;
+  return mxfp_common::make_tma_map_3d_fp8(
+      ptr, total_a_rows, k, tile_rows, bk,
+      CU_TENSOR_MAP_L2_PROMOTION_L2_256B, "MoE W6A8 FP8 TMA");
 }
 
 template <class ElementOut, int BM, int BN, int BK, int Stages,
@@ -1373,10 +1344,8 @@ void launch_moe_sb_typed(
   TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
 
   auto fn = moe_sb_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK, AlongN>;
-  if constexpr (Bytes >= 48 * 1024) {
-    err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-    TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
-  }
+  struct SmemTag {};
+  mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, device_index);
 
   auto mw = make_moe_tma_map_fp6(
       const_cast<void*>(weight.data_ptr()), int64_t(num_experts) * n_cols, k, BM, BK);
@@ -1423,10 +1392,8 @@ void launch_moe_sb_direct_typed(
 
   auto stream = at::cuda::getCurrentCUDAStream(device_index);
   auto fn = moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK>;
-  if constexpr (Bytes >= 48 * 1024) {
-    auto err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-    TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
-  }
+  struct SmemTag {};
+  mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, device_index);
 
   auto mw = make_moe_tma_map_fp6(
       const_cast<void*>(weight.data_ptr()), int64_t(num_experts) * n_cols, k, BM, BK);
@@ -1476,10 +1443,8 @@ void launch_moe_pt_typed(
   TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
 
   auto fn = moe_pt_gemm<ElementOut, BM, BN, Stages, WarpM, WarpN, GroupSize, AlongM, MinBlocks>;
-  if constexpr (Bytes >= 48 * 1024) {
-    err = cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes);
-    TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
-  }
+  struct SmemTag {};
+  mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, device_index);
 
   auto ma = make_moe_tma_map_fp8(
       const_cast<void*>(activation.data_ptr()), total_rows, k, BM, 128);

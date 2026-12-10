@@ -35,6 +35,10 @@ def bf16_ba_m16(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
 
 def select_config(m: int, n: int, k: int, *, sm_count: int = 0) -> W8A8Config:
     """Inspect the configuration selected by the SM-aware compiled C++ policy."""
+    if m <= 0 or n <= 0 or k <= 0:
+        raise ValueError(f"m, n, and k must be positive; got {(m, n, k)}")
+    if sm_count < 0:
+        raise ValueError(f"sm_count must be non-negative; got {sm_count}")
     load_library()
     return W8A8Config(*torch.ops.mxfp8_sm120.select_config(m, n, k, sm_count))
 

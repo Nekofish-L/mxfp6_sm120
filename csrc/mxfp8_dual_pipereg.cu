@@ -10,6 +10,7 @@
 #include "cute/arch/copy_sm90_tma.hpp"
 #include "cutlass/arch/barrier.h"
 #include "mxfp8_gemm/dual.cuh"
+#include "mxfp_common/launch_utils.cuh"
 
 namespace mxfp8_dual_pipereg {
 using Mma = cute::SM120::BLOCKSCALED::SM120_16x8x32_TN_VS<
@@ -174,8 +175,8 @@ void launch(at::Tensor const& hi,at::Tensor const& weight,
   constexpr int Bytes=(BM+2*BN)*BK*Stages;
   static_assert(Bytes==49152);
   auto fn=gemm<BM,BN,BK,Stages,K,WarpM,N>;
-  auto err=cudaFuncSetAttribute(fn,cudaFuncAttributeMaxDynamicSharedMemorySize,Bytes);
-  TORCH_CHECK(err==cudaSuccess,"cudaFuncSetAttribute dynamic shared failed: ",cudaGetErrorString(err));
+  struct SmemTag {};
+  mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, hi.get_device());
   auto mw=mxfp8_dual_detail::tensor_map(weight.data_ptr(),N,BM,K,BK);
   auto mhi=mxfp8_dual_detail::tensor_map(hi.data_ptr(),M,BN,K,BK);
   auto mres=mxfp8_dual_detail::tensor_map(res.data_ptr(),M,BN,K,BK);

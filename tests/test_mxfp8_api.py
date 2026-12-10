@@ -58,6 +58,13 @@ def test_compiled_policy_matches_source_intervals():
     valid_tactics = set(mxfp8.available_configs())
     policy_tactics = {cfg[0] for cfg in policy["tactics"].values()}
     assert valid_tactics == policy_tactics
+    assert mxfp8.available_configs() == tuple(sorted(policy_tactics))
+    assert mxfp8.available_configs(stream_k_only=True) == (815, 816, 916)
+
+    with pytest.raises(ValueError, match="m, n, and k must be positive"):
+        mxfp8.select_config(0, 128, 128)
+    with pytest.raises(ValueError, match="sm_count must be non-negative"):
+        mxfp8.select_config(16, 128, 128, sm_count=-1)
 
     device_sms = torch.cuda.get_device_properties(0).multi_processor_count
     sm_variants = (30, 36, 48, 70, 84, 110, 170, 188)

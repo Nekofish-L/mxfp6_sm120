@@ -1,7 +1,3 @@
-#ifndef NDEBUG
-#define NDEBUG
-#endif
-
 #include "mxfp6_gemm/w6a8_small_batch.cuh"
 
 namespace mxfp6_w6a8_small_batch {

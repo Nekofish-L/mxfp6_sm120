@@ -47,6 +47,7 @@
     "m64_sk2_min_k": 3072,
     "m64_pt32_nps_lo": 34.0,
     "m64_pt32_nps_hi": 50.0,
+    "m64_pt32_m_lt": 64,
     "m64_wide_nps": 66.0,
     "m64_ultra_wide_nps": 90.0
   },
@@ -58,8 +59,11 @@
     "narrow_nps": 20.0,
     "narrow_sk2_kmin": 6144,
     "med_nps": 34.0,
+    "med_pt32_nps_min": 26.0,
     "med_sk_kmin": 8192,
     "wide_nps": 66.0,
+    "wide_pt32_nps_max": 46.0,
+    "wide_coop_nps_min": 54.0,
     "ultra_wide_nps": 96.0,
     "wide_pp_kmin": 5120
   },
@@ -67,7 +71,6 @@
     "pad_base": 0.35,
     "pad_weight": 0.65,
     "multiwave_raw_weight": 0.88,
-    "short_k_max": 512,
     "pp_128x128_peak": 1.030,
     "pp_128x128_k_overhead": 100.0,
     "pt_128x256_min_m": 256,
