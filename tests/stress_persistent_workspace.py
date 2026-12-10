@@ -84,7 +84,7 @@ def main() -> None:
         a6 = mxfp6.pack_operand(a_codes, a_scales)
         a8 = torch.ops.mxfp6.expand_fp6_to_fp8(a6.values, m, k)
         out_dtype = torch.float16 if index % 2 == 0 else torch.bfloat16
-        config_id = 3 if m <= 17 else 16
+        config_id = 17 if m <= 17 else 16
         swizzle = (1, 2, 4, 8)[index % 4]
         raster = index % 3
         torch.ops.mxfp6.set_w6a8_config(

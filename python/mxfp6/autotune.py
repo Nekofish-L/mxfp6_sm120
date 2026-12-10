@@ -29,8 +29,8 @@ from ._loader import load_library
 
 
 AUTOTUNE_SCHEMA = 1
-CANDIDATE_ABI = "native-w6a8-30-v5"
-CANDIDATE_POLICY = "hybrid-all-families-through-m512-v2"
+CANDIDATE_ABI = "native-w6a8-18-v6"
+CANDIDATE_POLICY = "hybrid-all-families-through-m512-v3"
 TIMING_POLICY = "gemm-cuda-graph-events-two-stage-v5"
 FALLBACK_CONFIG_ID = -1
 DEFAULT_AUTOTUNE_WARMUP = 3
@@ -39,40 +39,28 @@ DEFAULT_AUTOTUNE_REPEATS = 3
 DEFAULT_ALL_FAMILIES_MAX_M = 512
 
 KERNEL_NAMES = (
-    "swapped_128x8_static_cooperative",
-    "swapped_128x8_stage4_static_cooperative",
-    "swapped_128x8_stage5_static_cooperative",
-    "swapped_128x8_stream_k",
-    "swapped_128x16_stage4_static_cooperative",
-    "swapped_64x16x256_static_pingpong",
-    "normal_64x64x128_pingpong",
-    "normal_64x64x128_static_pingpong",
-    "normal_64x64x128_stage4_static_pingpong",
-    "normal_64x64x256_static_pingpong",
-    "normal_64x128x128_pingpong",
-    "normal_64x128x128_static_pingpong",
+    "small_batch_16x8_k512_wk4",
+    "small_batch_32x8_k256_wk2",
+    "small_batch_64x8_k256_wk1",
+    "small_batch_64x8_k512_wk2",
+    "small_batch_32x16_k512_wk2",
+    "small_batch_64x16_k256_wk1",
+    "small_batch_32x32_k512_wk2",
+    "small_batch_64x32_k256_wk1",
+    "small_batch_32x64_k256_sk2",
+    "pipe_tile_32x128_an",
+    "pipe_tile_64x64_an",
+    "pipe_tile_64x128_am",
+    "pipe_tile_128x256",
+    "pipe_tile_256x128",
+    "swapped_128x64_stage3_cooperative",
     "normal_128x128x128_pingpong",
-    "normal_128x128x128_cooperative",
-    "normal_128x128x128_static_pingpong",
-    "normal_128x128x128_static_cooperative",
     "normal_128x128x128_stream_k",
-    "swapped_64x32x128_pingpong",
-    "swapped_64x32x128_stage3_pingpong",
-    "swapped_64x32x128_static_pingpong",
-    "swapped_64x32x128_stage3_static_pingpong",
-    "swapped_64x32x256_pingpong",
-    "swapped_64x32x256_stage2_pingpong",
-    "swapped_64x32x256_static_pingpong",
-    "swapped_64x32x256_stage2_static_pingpong",
-    "swapped_128x32_cooperative",
-    "swapped_128x32_stage2_cooperative",
-    "swapped_128x32_static_cooperative",
-    "swapped_128x32_stage2_static_cooperative",
-    "swapped_64x16x128_stage3_static_pingpong",
+    "normal_128x64x128_stream_k",
 )
 RASTER_NAMES = ("heuristic", "along_m", "along_n")
 SWIZZLES = (1, 2, 4, 8)
-STREAM_K_CONFIG_IDS = frozenset((3, 16))
+STREAM_K_CONFIG_IDS = frozenset((16, 17))
 
 
 @dataclass(frozen=True)
@@ -414,14 +402,11 @@ def _kernel_ids(m: int, k: int) -> tuple[int, ...]:
     if m <= _all_families_max_m():
         kernels = list(range(len(KERNEL_NAMES)))
     elif m <= 16:
-        kernels = [0, 1, 2, 3, 4, 5, 29]
-    elif m <= 32:
-        kernels = [
-            4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16,
-            17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
-        ]
+        kernels = [0, 1, 2, 3, 4, 5, 7]
+    elif m <= 64:
+        kernels = list(range(4, 15))
     else:
-        kernels = [6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        kernels = list(range(9, len(KERNEL_NAMES)))
     if k < 1024:
         kernels = [
             kernel for kernel in kernels

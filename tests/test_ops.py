@@ -1563,14 +1563,14 @@ def test_w6a8_candidate_registry(mxfp6) -> None:
     a6 = mxfp6.pack_operand(a_codes, sfa)
     b = mxfp6.pack_operand(b_codes, sfb)
     a8 = torch.ops.mxfp6.expand_fp6_to_fp8(a6.values, m, k)
-    assert torch.ops.mxfp6.w6a8_config_abi(a8) == "native-w6a8-30-v5"
+    assert torch.ops.mxfp6.w6a8_config_abi(a8) == "native-w6a8-18-v6"
     for out_dtype in (torch.float16, torch.bfloat16):
         torch.ops.mxfp6.set_w6a8_config(a8, m, n, k, -1, 1, 0, out_dtype)
         reference = torch.ops.mxfp6.gemm_w6a8(
             a8, b.values, a6.scales, b.scales, m, n, k, 1.0, out_dtype
         )
         assert reference.dtype == out_dtype
-        for config_id in range(30):
+        for config_id in range(18):
             actual = torch.ops.mxfp6.gemm_w6a8_config(
                 a8,
                 b.values,
@@ -1622,7 +1622,7 @@ def test_hybrid_autotune_candidate_policy(mxfp6) -> None:
         clear=False,
     ):
         expected_small = set(range(len(autotune.KERNEL_NAMES)))
-        expected_large = set(range(6, 17))
+        expected_large = set(range(9, len(autotune.KERNEL_NAMES)))
         if not mxfp6.is_stream_k_enabled():
             expected_small.difference_update(autotune.STREAM_K_CONFIG_IDS)
             expected_large.difference_update(autotune.STREAM_K_CONFIG_IDS)
@@ -2023,7 +2023,7 @@ def test_persistent_workspace(mxfp6) -> None:
     a6 = mxfp6.pack_operand(a_codes, sfa)
     b = mxfp6.pack_operand(b_codes, sfb)
     a8 = torch.ops.mxfp6.expand_fp6_to_fp8(a6.values, m, k)
-    torch.ops.mxfp6.set_w6a8_config(a8, m, n, k, 3, 1, 0, torch.bfloat16)
+    torch.ops.mxfp6.set_w6a8_config(a8, m, n, k, 16, 1, 0, torch.bfloat16)
     arguments = (
         a8,
         b.values,

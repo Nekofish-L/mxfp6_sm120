@@ -27,7 +27,26 @@
 #include "mxfp6_gemm/kernel_swapped.hpp"
 #include "mxfp6_gemm/packing.hpp"
 #include "mxfp6_gemm/quantization.hpp"
+#include "mxfp6_gemm/w6a8_dispatch_policy.hpp"
 #include "mxfp_common/workspace.hpp"
+
+namespace mxfp6_w6a8_small_batch {
+at::Tensor launch_small_batch(
+    at::Tensor const& a, at::Tensor const& b,
+    at::Tensor const& sfa, at::Tensor const& sfb,
+    int64_t m, int64_t n, int64_t k,
+    double alpha, int device_index, at::ScalarType out_dtype,
+    bool use_pdl, int64_t sub_config);
+}  // namespace mxfp6_w6a8_small_batch
+
+namespace mxfp6_w6a8_pipe_tile {
+at::Tensor launch_pipe_tile(
+    at::Tensor const& a, at::Tensor const& b,
+    at::Tensor const& sfa, at::Tensor const& sfb,
+    int64_t m, int64_t n, int64_t k,
+    double alpha, int device_index, at::ScalarType out_dtype,
+    bool use_pdl, int64_t sub_config);
+}  // namespace mxfp6_w6a8_pipe_tile
 
 using namespace cute;
 
@@ -180,45 +199,6 @@ bool is_target_nk(int64_t n, int64_t k) {
       (n == 7168 && k == 5120) ||
       (n == 17408 && k == 5120) ||
       (n == 5120 && k == 8704);
-}
-
-int64_t output_tile_count(int64_t m, int64_t n, int64_t tile_m) {
-  return round_up(m, tile_m) / tile_m * (round_up(n, 128) / 128);
-}
-
-int64_t final_wave_tiles(int64_t tiles, int sm_count) {
-  int64_t const tail = tiles % sm_count;
-  // A modulo-zero tail is a completely occupied final wave, not an empty one.
-  return tail == 0 ? sm_count : tail;
-}
-
-// Cache-only serving deliberately keeps an unknown eager-prefill shape on the
-// static path.  These two rules cover the repeatable post-graph tail-wave
-// holes seen on Qwen3.5-27B TP2 without starting a runtime profile.  Keep the
-// scope below the checked-in M=2048 entry: larger prefill limits should use an
-// offline cache until they have their own profiler evidence.
-bool use_eager_prefill_64x128(int64_t m, int64_t n, int64_t k,
-                               int sm_count) {
-  if (m < 1024 || m >= 2048 || n != 5120 || k != 3072) {
-    return false;
-  }
-  int64_t const tiles_64 = output_tile_count(m, n, 64);
-  int64_t const tiles_128 = output_tile_count(m, n, 128);
-  return final_wave_tiles(tiles_64, sm_count) >
-      final_wave_tiles(tiles_128, sm_count);
-}
-
-bool use_eager_prefill_stream_k(int64_t m, int64_t n, int64_t k,
-                                 int sm_count) {
-  if (!stream_k_enabled() || m < 1024 || m >= 2048 || k != 5120 ||
-      (n != 7168 && n != 8192)) {
-    return false;
-  }
-  int64_t const tail = output_tile_count(m, n, 128) % sm_count;
-  // Beyond the generic four-wave cutoff, retain Stream-K only for a very
-  // short final wave.  One third of an RTX 5090's SMs is conservative across
-  // the measured QKV and GDN-in windows, while avoiding its nearby regressions.
-  return tail > 0 && tail <= sm_count / 3;
 }
 
 void check_input(at::Tensor const& tensor,
@@ -740,14 +720,6 @@ at::Tensor launch_normal_policy(at::Tensor const& a,
       8, RasterOrder::Heuristic, stream_k_splits);
 }
 
-enum class W6A8Kernel128 {
-  Pingpong,
-  Cooperative,
-  StreamK,
-  StaticPingpong,
-  StaticCooperative,
-};
-
 RasterOrder parse_raster_order(int64_t value) {
   switch (value) {
     case 0:
@@ -766,52 +738,9 @@ void check_swizzle(int64_t value) {
               "swizzle must be one of 1, 2, 4, or 8; got ", value);
 }
 
-at::Tensor launch_w6a8_128(at::Tensor const& a,
-                           at::Tensor const& b,
-                           at::Tensor const& sfa,
-                           at::Tensor const& sfb,
-                           int64_t m,
-                           int64_t n,
-                           int64_t k,
-                           double alpha,
-                           int device_index,
-                           int sm_count,
-                           W6A8Kernel128 kernel,
-                           int swizzle,
-                           RasterOrder raster,
-                           bool use_pdl) {
-  namespace kernels = mxfp6_gemm::normal;
-  if (kernel == W6A8Kernel128::StreamK && !stream_k_enabled()) {
-    kernel = W6A8Kernel128::Pingpong;
-  }
-  switch (kernel) {
-    case W6A8Kernel128::Pingpong:
-      return launch_normal<kernels::KernelW6A8_128x128x128Pingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle, raster, 1, 0, use_pdl);
-    case W6A8Kernel128::Cooperative:
-      return launch_normal<kernels::KernelW6A8_128x128x128Cooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle, raster, 1, 0, use_pdl);
-    case W6A8Kernel128::StreamK:
-      return launch_normal<kernels::KernelW6A8_128x128x128StreamK>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle, raster, 1, 0, use_pdl);
-    case W6A8Kernel128::StaticPingpong:
-      return launch_normal<kernels::KernelW6A8_128x128x128StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle, raster, 1, sm_count, use_pdl);
-    case W6A8Kernel128::StaticCooperative:
-      return launch_normal<kernels::KernelW6A8_128x128x128StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle, raster, 1, sm_count, use_pdl);
-  }
-  TORCH_CHECK(false, "unreachable W6A8 kernel selection");
-}
-
-// Stable candidate IDs used by the Python first-use autotuner. All candidates
-// are native kernels compiled into this extension; JIT here means selecting a
-// precompiled implementation for a new shape and caching that decision.
+// Pruned 18-config orthogonal W6A8 portfolio (9 small_batch + 5 pipe_tile +
+// 4 CUTLASS kernels). Config IDs 0..17 are stable across static dispatch and
+// optional runtime autotuning.
 at::Tensor launch_w6a8_config(at::Tensor const& a,
                               at::Tensor const& b,
                               at::Tensor const& sfa,
@@ -825,151 +754,55 @@ at::Tensor launch_w6a8_config(at::Tensor const& a,
                               int64_t config_id,
                               int64_t swizzle,
                               int64_t raster_order,
-                              bool use_pdl) {
+                              bool use_pdl,
+                              int64_t splits = 1) {
   namespace normal = mxfp6_gemm::normal;
   namespace swapped = mxfp6_gemm::swapped;
   check_swizzle(swizzle);
   RasterOrder const raster = parse_raster_order(raster_order);
   int const swizzle_value = static_cast<int>(swizzle);
+  int const splits_value = static_cast<int>(splits > 0 ? splits : 1);
 
+  if (config_id >= 0 && config_id <= 8) {
+    return mxfp6_w6a8_small_batch::launch_small_batch(
+        a, b, sfa, sfb, m, n, k, alpha, device_index,
+        current_output_dtype, use_pdl, config_id);
+  }
+  if (config_id >= 9 && config_id <= 13) {
+    return mxfp6_w6a8_pipe_tile::launch_pipe_tile(
+        a, b, sfa, sfb, m, n, k, alpha, device_index,
+        current_output_dtype, use_pdl, config_id - 9);
+  }
   switch (config_id) {
-    case 0:
-      return launch_swapped<swapped::KernelW6A8_128x8StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 1:
-      return launch_swapped<
-          swapped::KernelW6A8_128x8Stage4StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 2:
-      return launch_swapped<
-          swapped::KernelW6A8_128x8Stage5StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 3:
-      if (!stream_k_enabled()) {
-        return launch_swapped<
-            swapped::KernelW6A8_128x8Stage4StaticCooperative>(
-            a, b, sfa, sfb, m, n, k, alpha, device_index,
-            swizzle_value, raster, 1, sm_count, use_pdl);
-      }
-      return launch_swapped<swapped::KernelW6A8_128x8StreamK>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 4:
-      return launch_swapped<
-          swapped::KernelW6A8_128x16Stage4StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 5:
-      return launch_swapped<swapped::KernelW6A8_64x16x256StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 6:
-      return launch_normal<normal::KernelW6A8_64x64x128Pingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, 0, use_pdl);
-    case 7:
-      return launch_normal<normal::KernelW6A8_64x64x128StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 8:
-      return launch_normal<
-          normal::KernelW6A8_64x64x128Stage4StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 9:
-      return launch_normal<normal::KernelW6A8_64x64x256StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 10:
-      return launch_normal<normal::KernelW6A8_64x128x128Pingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, 0, use_pdl);
-    case 11:
-      return launch_normal<normal::KernelW6A8_64x128x128StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 12:
-      return launch_w6a8_128(
-          a, b, sfa, sfb, m, n, k, alpha, device_index, sm_count,
-          W6A8Kernel128::Pingpong, swizzle_value, raster, use_pdl);
-    case 13:
-      return launch_w6a8_128(
-          a, b, sfa, sfb, m, n, k, alpha, device_index, sm_count,
-          W6A8Kernel128::Cooperative, swizzle_value, raster, use_pdl);
     case 14:
-      return launch_w6a8_128(
-          a, b, sfa, sfb, m, n, k, alpha, device_index, sm_count,
-          W6A8Kernel128::StaticPingpong, swizzle_value, raster, use_pdl);
+      return launch_swapped<swapped::KernelW6A8_128x64Stage3Cooperative>(
+          a, b, sfa, sfb, m, n, k, alpha, device_index,
+          swizzle_value, raster, 1, 0, use_pdl);
     case 15:
-      return launch_w6a8_128(
-          a, b, sfa, sfb, m, n, k, alpha, device_index, sm_count,
-          W6A8Kernel128::StaticCooperative, swizzle_value, raster, use_pdl);
+      return launch_normal<normal::KernelW6A8_128x128x128Pingpong>(
+          a, b, sfa, sfb, m, n, k, alpha, device_index,
+          swizzle_value, raster, 1, 0, use_pdl);
     case 16:
-      return launch_w6a8_128(
-          a, b, sfa, sfb, m, n, k, alpha, device_index, sm_count,
-          W6A8Kernel128::StreamK, swizzle_value, raster, use_pdl);
+      if (!stream_k_enabled()) {
+        return launch_normal<normal::KernelW6A8_128x128x128Pingpong>(
+            a, b, sfa, sfb, m, n, k, alpha, device_index,
+            swizzle_value, raster, 1, 0, use_pdl);
+      }
+      return launch_normal<normal::KernelW6A8_128x128x128StreamK>(
+          a, b, sfa, sfb, m, n, k, alpha, device_index,
+          swizzle_value, raster, splits_value, sm_count, use_pdl);
     case 17:
-      return launch_swapped<swapped::KernelW6A8_64x32x128Pingpong>(
+      if (!stream_k_enabled()) {
+        return launch_swapped<swapped::KernelW6A8_128x64Stage3Cooperative>(
+            a, b, sfa, sfb, m, n, k, alpha, device_index,
+            swizzle_value, raster, 1, 0, use_pdl);
+      }
+      return launch_normal<normal::KernelW6A8_128x64x128StreamK>(
           a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, 0, use_pdl);
-    case 18:
-      return launch_swapped<swapped::KernelW6A8_64x32x128Stage3Pingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, 0, use_pdl);
-    case 19:
-      return launch_swapped<swapped::KernelW6A8_64x32x128StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 20:
-      return launch_swapped<
-          swapped::KernelW6A8_64x32x128Stage3StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 21:
-      return launch_swapped<swapped::KernelW6A8_64x32x256Pingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, 0, use_pdl);
-    case 22:
-      return launch_swapped<swapped::KernelW6A8_64x32x256Stage2Pingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, 0, use_pdl);
-    case 23:
-      return launch_swapped<swapped::KernelW6A8_64x32x256StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 24:
-      return launch_swapped<
-          swapped::KernelW6A8_64x32x256Stage2StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 25:
-      return launch_swapped<swapped::KernelW6A8_128x32Cooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, 0, use_pdl);
-    case 26:
-      return launch_swapped<swapped::KernelW6A8_128x32Stage2Cooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, 0, use_pdl);
-    case 27:
-      return launch_swapped<swapped::KernelW6A8_128x32StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 28:
-      return launch_swapped<
-          swapped::KernelW6A8_128x32Stage2StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
-    case 29:
-      return launch_swapped<
-          swapped::KernelW6A8_64x16x128Stage3StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          swizzle_value, raster, 1, sm_count, use_pdl);
+          swizzle_value, raster, splits_value, sm_count, use_pdl);
   }
   TORCH_CHECK(false, "unknown W6A8 config_id ", config_id,
-              "; expected an integer in [0, 29]");
+              "; expected an integer in [0, 17]");
 }
 
 bool set_w6a8_config_cuda(at::Tensor const& anchor,
@@ -993,8 +826,8 @@ bool set_w6a8_config_cuda(at::Tensor const& anchor,
     w6a8_overrides.erase(key);
     return true;
   }
-  TORCH_CHECK(config_id <= 29,
-              "config_id must be in [0, 29], or negative to erase; got ",
+  TORCH_CHECK(config_id <= 17,
+              "config_id must be in [0, 17], or negative to erase; got ",
               config_id);
   check_swizzle(swizzle);
   parse_raster_order(raster_order);
@@ -1004,12 +837,25 @@ bool set_w6a8_config_cuda(at::Tensor const& anchor,
 
 std::string w6a8_config_abi_cuda(at::Tensor const& anchor) {
   TORCH_CHECK(anchor.is_cuda(), "anchor must be a CUDA tensor");
-  return "native-w6a8-30-v5";
+  return "native-w6a8-18-v6";
 }
 
-// Native W6A8 dispatcher. The persistent B operand remains packed E3M2 while
-// transient A is byte-addressable E4M3. Exact entries are profiler winners;
-// the fallback uses Stream-K only for a visibly under-filled final wave.
+std::vector<int64_t> w6a8_select_config_op(int64_t m,
+                                           int64_t n,
+                                           int64_t k,
+                                           int64_t sm_count,
+                                           bool stream_k) {
+  TORCH_CHECK(m > 0 && n > 0 && k > 0, "W6A8 dimensions must be positive");
+  auto const cfg =
+      mxfp6_w6a8_policy::select_config(m, n, k, sm_count, stream_k);
+  return {cfg.config_id, cfg.splits, cfg.swizzle, cfg.raster_order};
+}
+
+std::string w6a8_policy_sha256_op() {
+  return std::string(mxfp6_w6a8_policy::policy_sha256);
+}
+
+// SM-aware W6A8 static dispatcher generated from python/mxfp6/w6a8_dispatch.json.
 at::Tensor launch_w6a8_policy(at::Tensor const& a,
                               at::Tensor const& b,
                               at::Tensor const& sfa,
@@ -1021,10 +867,6 @@ at::Tensor launch_w6a8_policy(at::Tensor const& a,
                               int device_index,
                               int sm_count,
                               bool use_pdl) {
-  namespace normal = mxfp6_gemm::normal;
-  namespace swapped = mxfp6_gemm::swapped;
-  bool const target_nk = is_target_nk(n, k);
-
   W6A8LaunchConfig override_config{};
   if (find_w6a8_override(
           device_index, m, n, k, current_output_dtype, override_config)) {
@@ -1034,311 +876,11 @@ at::Tensor launch_w6a8_policy(at::Tensor const& a,
         override_config.raster_order, use_pdl);
   }
 
-  // Keeping logical M in the tensor-core N dimension avoids wasting a 64- or
-  // 128-row activation tile in decode and very-small-prefill workloads.
-  if (target_nk && m == 1) {
-    if (n == 8192 && k == 5120) {
-      return launch_swapped<swapped::KernelW6A8_128x8Stage4StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          4, RasterOrder::Heuristic, 1, sm_count, use_pdl);
-    }
-    if (n == 5120 && k == 3072) {
-      return launch_swapped<swapped::KernelW6A8_128x8Stage5StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, sm_count, use_pdl);
-    }
-    if (n == 7168 && k == 5120) {
-      return launch_swapped<swapped::KernelW6A8_128x8StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::Heuristic, 1, sm_count, use_pdl);
-    }
-    if (n == 17408 && k == 5120) {
-      return launch_swapped<swapped::KernelW6A8_128x8StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, sm_count, use_pdl);
-    }
-    if (stream_k_enabled()) {
-      return launch_swapped<swapped::KernelW6A8_128x8StreamK>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          2, RasterOrder::AlongM, 1, sm_count, use_pdl);
-    }
-    return launch_swapped<
-        swapped::KernelW6A8_128x8Stage4StaticCooperative>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        2, RasterOrder::AlongM, 1, sm_count, use_pdl);
-  }
-
-  if (target_nk && m == 16) {
-    if (n == 8192 && k == 5120) {
-      return launch_swapped<
-          swapped::KernelW6A8_64x16x128Stage3StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          2, RasterOrder::AlongN, 1, sm_count, use_pdl);
-    }
-    if (n == 5120 && k == 3072) {
-      return launch_swapped<
-          swapped::KernelW6A8_64x16x128Stage3StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          2, RasterOrder::AlongN, 1, sm_count, use_pdl);
-    }
-    if (n == 7168 && k == 5120) {
-      return launch_swapped<
-          swapped::KernelW6A8_64x16x128Stage3StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, sm_count, use_pdl);
-    }
-    if (n == 17408 && k == 5120) {
-      return launch_swapped<swapped::KernelW6A8_128x16Stage4StaticCooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, sm_count, use_pdl);
-    }
-    if (n == 5120 && k == 8704) {
-      return launch_swapped<
-          swapped::KernelW6A8_64x16x128Stage3StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          2, RasterOrder::AlongN, 1, sm_count, use_pdl);
-    }
-    return launch_swapped<swapped::KernelW6A8_64x16x256StaticPingpong>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        2, RasterOrder::AlongM, 1, sm_count, use_pdl);
-  }
-
-  if (target_nk && m == 24) {
-    if ((n == 5120 && k == 3072) || (n == 5120 && k == 8704)) {
-      return launch_swapped<swapped::KernelW6A8_64x32x128Pingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, 0, use_pdl);
-    }
-    if ((n == 8192 && k == 5120) || (n == 7168 && k == 5120)) {
-      return launch_swapped<swapped::KernelW6A8_128x32Cooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, 0, use_pdl);
-    }
-    if (n == 17408 && k == 5120) {
-      return launch_swapped<swapped::KernelW6A8_128x32Cooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongN, 1, 0, use_pdl);
-    }
-  }
-
-  if (target_nk && m == 32) {
-    if (n == 8192 && k == 5120) {
-      return launch_swapped<swapped::KernelW6A8_128x32Cooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, 0, use_pdl);
-    }
-    if (n == 5120 && k == 3072) {
-      return launch_swapped<swapped::KernelW6A8_64x32x256StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          2, RasterOrder::AlongM, 1, sm_count, use_pdl);
-    }
-    if (n == 7168 && k == 5120) {
-      return launch_swapped<swapped::KernelW6A8_128x32Cooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, 0, use_pdl);
-    }
-    if (n == 17408 && k == 5120) {
-      return launch_swapped<swapped::KernelW6A8_128x32Cooperative>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::Heuristic, 1, 0, use_pdl);
-    }
-    return launch_swapped<swapped::KernelW6A8_64x32x128Pingpong>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        1, RasterOrder::Heuristic, 1, 0, use_pdl);
-  }
-
-  if (target_nk && m == 40 && n == 5120 && k == 3072) {
-    return launch_swapped<swapped::KernelW6A8_64x32x128Stage3Pingpong>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        1, RasterOrder::AlongM, 1, 0, use_pdl);
-  }
-
-  if (target_nk && m == 48 && n == 5120 && k == 3072) {
-    return launch_swapped<
-        swapped::KernelW6A8_64x32x128Stage3StaticPingpong>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        4, RasterOrder::AlongN, 1, sm_count, use_pdl);
-  }
-
-  if (target_nk && m == 64) {
-    if (n == 5120 && k == 3072) {
-      return launch_normal<normal::KernelW6A8_64x64x128Stage4StaticPingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, sm_count, use_pdl);
-    }
-    return launch_normal<normal::KernelW6A8_64x64x128StaticPingpong>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        n == 5120 && k == 8704 ? 8 : 2,
-        RasterOrder::AlongM, 1, sm_count, use_pdl);
-  }
-
-  if (target_nk && m == 96) {
-    if (n == 17408 && k == 5120) {
-      return launch_normal<normal::KernelW6A8_64x128x128Pingpong>(
-          a, b, sfa, sfb, m, n, k, alpha, device_index,
-          4, RasterOrder::AlongM, 1, 0, use_pdl);
-    }
-    return launch_normal<normal::KernelW6A8_64x128x128StaticPingpong>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        n == 8192 ? 2 : 1, RasterOrder::AlongM, 1, sm_count, use_pdl);
-  }
-
-  if (target_nk && m == 512) {
-    if (n == 8192 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::Pingpong,
-          4, RasterOrder::AlongM, use_pdl);
-    }
-    if (n == 5120 && k == 3072) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::StaticPingpong,
-          8, RasterOrder::AlongM, use_pdl);
-    }
-    if (n == 7168 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::StreamK,
-          1, RasterOrder::AlongN, use_pdl);
-    }
-    if (n == 17408 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::StreamK,
-          8, RasterOrder::AlongN, use_pdl);
-    }
-    return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-        device_index, sm_count, W6A8Kernel128::Pingpong,
-        1, RasterOrder::AlongM, use_pdl);
-  }
-
-  if (target_nk && m == 1024) {
-    if (n == 8192 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::StreamK,
-          1, RasterOrder::AlongM, use_pdl);
-    }
-    if (n == 7168 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::Pingpong,
-          4, RasterOrder::AlongM, use_pdl);
-    }
-    if (n == 17408 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::StreamK,
-          1, RasterOrder::AlongM, use_pdl);
-    }
-    return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-        device_index, sm_count, W6A8Kernel128::Pingpong,
-        1, RasterOrder::AlongM, use_pdl);
-  }
-
-  if (target_nk && m == 2048) {
-    if ((n == 8192 && k == 5120) || (n == 7168 && k == 5120)) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::StreamK,
-          n == 7168 ? 2 : 1, RasterOrder::AlongM, use_pdl);
-    }
-    if (n == 17408 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::Pingpong,
-          1, RasterOrder::AlongN, use_pdl);
-    }
-    return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-        device_index, sm_count, W6A8Kernel128::Cooperative,
-        1, RasterOrder::AlongM, use_pdl);
-  }
-
-  if (target_nk && m == 4096) {
-    if (n == 8192 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::StaticCooperative,
-          1, RasterOrder::AlongM, use_pdl);
-    }
-    if (n == 5120 && k == 3072) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::StaticPingpong,
-          2, RasterOrder::AlongM, use_pdl);
-    }
-    if (n == 7168 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::Cooperative,
-          1, RasterOrder::AlongM, use_pdl);
-    }
-    if (n == 17408 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::Pingpong,
-          1, RasterOrder::AlongN, use_pdl);
-    }
-    return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-        device_index, sm_count, W6A8Kernel128::StaticPingpong,
-        1, RasterOrder::AlongM, use_pdl);
-  }
-
-  if (target_nk && m == 8192) {
-    if (n == 7168 && k == 5120) {
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::Pingpong,
-          1, RasterOrder::AlongN, use_pdl);
-    }
-    if (n == 5120 && k == 8704) {
-      if (current_output_dtype == at::kHalf) {
-        return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-            device_index, sm_count, W6A8Kernel128::Pingpong,
-            1, RasterOrder::AlongM, use_pdl);
-      }
-      return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-          device_index, sm_count, W6A8Kernel128::StreamK,
-          1, RasterOrder::AlongN, use_pdl);
-    }
-    return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-        device_index, sm_count, W6A8Kernel128::StaticPingpong,
-        1, (n == 5120 && k == 3072)
-               ? RasterOrder::AlongM
-               : RasterOrder::AlongN,
-        use_pdl);
-  }
-
-  if (use_eager_prefill_64x128(m, n, k, sm_count)) {
-    return launch_normal<normal::KernelW6A8_64x128x128Pingpong>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        1, RasterOrder::Heuristic, 1, 0, use_pdl);
-  }
-
-  if (use_eager_prefill_stream_k(m, n, k, sm_count)) {
-    return launch_w6a8_128(
-        a, b, sfa, sfb, m, n, k, alpha, device_index, sm_count,
-        W6A8Kernel128::StreamK, 1, RasterOrder::Heuristic, use_pdl);
-  }
-
-  if (m <= 8) {
-    return launch_swapped<swapped::KernelW6A8_128x8Stage4StaticCooperative>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        4, RasterOrder::Heuristic, 1, sm_count, use_pdl);
-  }
-  if (m <= 16) {
-    return launch_swapped<swapped::KernelW6A8_128x8StaticCooperative>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        2, RasterOrder::Heuristic, 1, sm_count, use_pdl);
-  }
-  if (m <= 64) {
-    return launch_normal<normal::KernelW6A8_64x64x128StaticPingpong>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        2, RasterOrder::Heuristic, 1, sm_count, use_pdl);
-  }
-  if (m <= 128) {
-    return launch_normal<normal::KernelW6A8_64x128x128StaticPingpong>(
-        a, b, sfa, sfb, m, n, k, alpha, device_index,
-        2, RasterOrder::Heuristic, 1, sm_count, use_pdl);
-  }
-
-  int64_t const tiles = round_up(m, 128) / 128 * (round_up(n, 128) / 128);
-  int64_t const tail = tiles % sm_count;
-  bool const underfilled_tail = k >= 2048 &&
-      ((tiles < sm_count) ||
-       (tiles <= 4LL * sm_count && tail > 0 && tail < sm_count / 2));
-  return launch_w6a8_128(a, b, sfa, sfb, m, n, k, alpha,
-      device_index, sm_count,
-      underfilled_tail ? W6A8Kernel128::StreamK
-                       : W6A8Kernel128::Pingpong,
-      underfilled_tail ? 1 : 2, RasterOrder::Heuristic, use_pdl);
+  auto const cfg = mxfp6_w6a8_policy::select_config(
+      m, n, k, sm_count, stream_k_enabled());
+  return launch_w6a8_config(
+      a, b, sfa, sfb, m, n, k, alpha, device_index, sm_count,
+      cfg.config_id, cfg.swizzle, cfg.raster_order, use_pdl, cfg.splits);
 }
 
 at::Tensor gemm_cuda_impl(at::Tensor const& a,
@@ -1426,10 +968,9 @@ at::Tensor gemm_cuda_impl(at::Tensor const& a,
     }
     if (n == 5120 && k == 3072) {
       auto a_e4m3 = mxfp6_gemm::torch_ext::expand_fp6_to_fp8_cuda(a, m, k);
-      return launch_normal<
-          mxfp6_gemm::normal::KernelW6A8_64x64x128Stage4StaticPingpong>(
+      return launch_w6a8_policy(
           a_e4m3, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, properties.multiProcessorCount, true);
+          properties.multiProcessorCount, true);
     }
     if (n == 7168 && k == 5120) {
       return launch_swapped<
@@ -1444,26 +985,18 @@ at::Tensor gemm_cuda_impl(at::Tensor const& a,
           1, RasterOrder::AlongM);
     }
     auto a_e4m3 = mxfp6_gemm::torch_ext::expand_fp6_to_fp8_cuda(a, m, k);
-    return launch_normal<
-        mxfp6_gemm::normal::KernelW6A8_64x64x128StaticPingpong>(
+    return launch_w6a8_policy(
         a_e4m3, b, sfa, sfb, m, n, k, alpha, device_index,
-        8, RasterOrder::AlongM, 1, properties.multiProcessorCount, true);
+        properties.multiProcessorCount, true);
   }
 
   if (m == 96 && target_nk) {
     if ((n == 8192 && k == 5120) ||
         (n == 17408 && k == 5120)) {
       auto a_e4m3 = mxfp6_gemm::torch_ext::expand_fp6_to_fp8_cuda(a, m, k);
-      if (n == 8192) {
-        return launch_normal<
-            mxfp6_gemm::normal::KernelW6A8_64x128x128StaticPingpong>(
-            a_e4m3, b, sfa, sfb, m, n, k, alpha, device_index,
-            2, RasterOrder::AlongM, 1, properties.multiProcessorCount, true);
-      }
-      return launch_normal<
-          mxfp6_gemm::normal::KernelW6A8_64x128x128Pingpong>(
+      return launch_w6a8_policy(
           a_e4m3, b, sfa, sfb, m, n, k, alpha, device_index,
-          4, RasterOrder::AlongM, 1, 0, true);
+          properties.multiProcessorCount, true);
     }
     if (n == 7168 && k == 5120) {
       return launch_swapped<
@@ -1491,28 +1024,9 @@ at::Tensor gemm_cuda_impl(at::Tensor const& a,
           8, RasterOrder::AlongM, 1, properties.multiProcessorCount);
     }
     auto a_e4m3 = mxfp6_gemm::torch_ext::expand_fp6_to_fp8_cuda(a, m, k);
-    if (n == 8192 && k == 5120) {
-      return launch_normal<
-          mxfp6_gemm::normal::KernelW6A8_64x64x128StaticPingpong>(
-          a_e4m3, b, sfa, sfb, m, n, k, alpha, device_index,
-          4, RasterOrder::AlongN, 1, properties.multiProcessorCount, true);
-    }
-    if (n == 7168 && k == 5120) {
-      return launch_normal<
-          mxfp6_gemm::normal::KernelW6A8_64x64x256StaticPingpong>(
-          a_e4m3, b, sfa, sfb, m, n, k, alpha, device_index,
-          8, RasterOrder::AlongN, 1, properties.multiProcessorCount, true);
-    }
-    if (n == 17408 && k == 5120) {
-      return launch_normal<
-          mxfp6_gemm::normal::KernelW6A8_64x64x128Pingpong>(
-          a_e4m3, b, sfa, sfb, m, n, k, alpha, device_index,
-          1, RasterOrder::AlongM, 1, 0, true);
-    }
-    return launch_normal<
-        mxfp6_gemm::normal::KernelW6A8_64x64x128StaticPingpong>(
+    return launch_w6a8_policy(
         a_e4m3, b, sfa, sfb, m, n, k, alpha, device_index,
-        2, RasterOrder::AlongN, 1, properties.multiProcessorCount, true);
+        properties.multiProcessorCount, true);
   }
 
   if (target_nk && m == 1) {
@@ -1860,6 +1374,9 @@ TORCH_LIBRARY(mxfp6, m) {
         "int config_id, int swizzle, int raster_order, "
         "ScalarType? out_dtype=None) -> bool");
   m.def("w6a8_config_abi(Tensor anchor) -> str");
+  m.def("w6a8_select_config(int m, int n, int k, int sm_count=0, bool stream_k=True) -> int[]",
+        &w6a8_select_config_op);
+  m.def("w6a8_policy_sha256() -> str", &w6a8_policy_sha256_op);
   m.def("begin_workspace_planning(Tensor anchor) -> ()");
   m.def("finalize_workspace_planning(Tensor anchor) -> Dict(str, int)");
   m.def("workspace_stats(Tensor anchor) -> Dict(str, int)");

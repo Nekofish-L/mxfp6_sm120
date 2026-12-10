@@ -111,10 +111,23 @@ if(MXFP6_BUILD_STANDALONE)
   )
 endif()
 
+# Generated SM-aware W6A8 static dispatch header.
+set(MXFP6_GENERATED_INCLUDE "${CMAKE_CURRENT_BINARY_DIR}/generated")
+set(MXFP6_W6A8_POLICY_HEADER "${MXFP6_GENERATED_INCLUDE}/mxfp6_gemm/w6a8_dispatch_policy.hpp")
+add_custom_command(
+  OUTPUT "${MXFP6_W6A8_POLICY_HEADER}"
+  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/generate_w6a8_dispatch.py"
+          "${CMAKE_CURRENT_SOURCE_DIR}/python/mxfp6/w6a8_dispatch.json" "${MXFP6_W6A8_POLICY_HEADER}"
+  DEPENDS scripts/generate_w6a8_dispatch.py python/mxfp6/w6a8_dispatch.json
+  VERBATIM)
+
 # A dispatcher-only shared library: Python loads it with
 # torch.ops.load_library(), so no CPython/PYBIND11 module is required.
 add_library(mxfp6_torch SHARED
+  "${MXFP6_W6A8_POLICY_HEADER}"
   csrc/torch_extension.cu
+  csrc/w6a8_small_batch.cu
+  csrc/w6a8_pipe_tile.cu
   csrc/qwen4_gr.cu
   csrc/moe.cu
   csrc/packing.cu
@@ -122,6 +135,7 @@ add_library(mxfp6_torch SHARED
 )
 
 target_include_directories(mxfp6_torch PRIVATE
+  "${MXFP6_GENERATED_INCLUDE}"
   "${CMAKE_CURRENT_SOURCE_DIR}/csrc/include"
   "${CUTLASS_DIR}/include"
   "${CUTLASS_DIR}/tools/util/include"
@@ -132,6 +146,7 @@ target_compile_options(mxfp6_torch PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:
       -arch=sm_120a
       -DCUTLASS_ENABLE_GDC_FOR_SM100=1
+      -DNDEBUG
       --expt-relaxed-constexpr
       -O3
       -Xcompiler=-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=.
