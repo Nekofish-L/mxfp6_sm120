@@ -1,5 +1,9 @@
 """Graph replay, optional injection, fusion regimes and bit-exact downstream MXFP8 for Qwen4 GR."""
 
+import ctypes
+import shutil
+import subprocess
+
 import pytest
 import torch
 from torch.nn import functional as F
@@ -262,3 +266,110 @@ def test_tp2_prefill_graphs_reuse_mailboxes(tmp_path):
     torch.multiprocessing.spawn(
         _check_tp2_graphs, args=(str(tmp_path / "store"),), nprocs=2
     )
+
+
+_QWEN4_PDL_PRODUCER_CU = r"""
+#include <cuda_runtime.h>
+#include <cstdint>
+
+__global__ void delayed_copy(uint16_t* dest, const uint16_t* src, int n) {
+    cudaTriggerProgrammaticLaunchCompletion();
+    unsigned long long start = clock64();
+    while (clock64() - start < 18000000ULL) {}
+    int stride = gridDim.x * blockDim.x;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) {
+        dest[i] = src[i];
+    }
+}
+
+extern "C" int produce(void* dest, const void* src, int n, void* stream) {
+    int blocks = (n + 255) / 256;
+    if (blocks < 1) blocks = 1;
+    if (blocks > 32) blocks = 32;
+    cudaLaunchConfig_t cfg{};
+    cfg.stream = static_cast<cudaStream_t>(stream);
+    cfg.gridDim = dim3(blocks);
+    cfg.blockDim = dim3(256);
+    cudaLaunchAttribute attr{};
+    attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed = 1;
+    cfg.attrs = &attr;
+    cfg.numAttrs = 1;
+    return static_cast<int>(cudaLaunchKernelEx(
+        &cfg, delayed_copy,
+        static_cast<uint16_t*>(dest), static_cast<const uint16_t*>(src), n));
+}
+"""
+
+
+def test_qwen4_gr_pdl_consumers_wait_before_reading_inputs(weights, tmp_path, monkeypatch):
+    nvcc = shutil.which("nvcc")
+    if nvcc is None:
+        pytest.skip("nvcc not found in PATH")
+    monkeypatch.setenv("MXFP6_AUTOTUNE", "off")
+    mxfp6.load_library()
+
+    src = tmp_path / "qwen4_pdl_producer.cu"
+    so = tmp_path / "qwen4_pdl_producer.so"
+    src.write_text(_QWEN4_PDL_PRODUCER_CU)
+    subprocess.run(
+        [nvcc, "-arch=sm_120a", "--shared", "-Xcompiler", "-fPIC", str(src), "-o", str(so)],
+        check=True,
+    )
+    lib = ctypes.CDLL(str(so))
+    lib.produce.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    lib.produce.restype = ctypes.c_int
+
+    (_, down, down_cutlass), (_, up, up_cutlass) = weights
+    gen = torch.Generator(device="cuda").manual_seed(409)
+
+    for schedule, m in (("3launch", 8), ("hybrid", 192), ("large", 384)):
+        res = torch.randn((m, 8192), device="cuda", dtype=torch.bfloat16, generator=gen)
+        prev_fresh = torch.randn((m, 2048), device="cuda", dtype=torch.bfloat16, generator=gen)
+        prev_stale = -prev_fresh
+        prev_buf = prev_fresh.clone()
+        prev_inj = torch.randn((m, 4), device="cuda", dtype=torch.bfloat16, generator=gen)
+        norm_w = torch.randn((8192,), device="cuda", dtype=torch.bfloat16, generator=gen) * 0.1
+        inj_w = torch.randn((4, 8192), device="cuda", dtype=torch.bfloat16, generator=gen) * (8192**-0.5)
+        se_w = torch.randn((1, 2048), device="cuda", dtype=torch.bfloat16, generator=gen) * (2048**-0.5)
+
+        ref_res, ref_mix, ref_fp8, _, _, _ = mxfp6.qwen4_gr_forward(
+            res, norm_w, down, up,
+            prev_block_output=prev_fresh, prev_injection=prev_inj,
+            injection_weight=inj_w, down_cutlass=down_cutlass, up_cutlass=up_cutlass,
+            shared_expert_gate_weight=se_w, emit_mxfp8=True, schedule=schedule,
+        )
+
+        for _ in range(3):
+            prev_buf.copy_(prev_stale)
+            torch.cuda.synchronize()
+            rc = lib.produce(
+                prev_buf.data_ptr(), prev_fresh.data_ptr(), prev_buf.numel(),
+                torch.cuda.current_stream().cuda_stream,
+            )
+            assert rc == 0
+            out_res, out_mix, out_fp8, _, _, _ = mxfp6.qwen4_gr_forward(
+                res, norm_w, down, up,
+                prev_block_output=prev_buf, prev_injection=prev_inj,
+                injection_weight=inj_w, down_cutlass=down_cutlass, up_cutlass=up_cutlass,
+                shared_expert_gate_weight=se_w, emit_mxfp8=True, schedule=schedule,
+            )
+            assert torch.equal(out_res, ref_res)
+            assert torch.equal(out_mix, ref_mix)
+            assert torch.equal(out_fp8, ref_fp8)
+
+    # qwen4_gr_decode (auto PDL schedule)
+    x_fresh = torch.randn((8, 8192), device="cuda", dtype=torch.bfloat16, generator=gen)
+    x_stale = -x_fresh
+    x_buf = x_fresh.clone()
+    ref_dec, _ = mxfp6.qwen4_gr_decode(x_fresh, down, up, schedule="auto")
+    for _ in range(3):
+        x_buf.copy_(x_stale)
+        torch.cuda.synchronize()
+        rc = lib.produce(
+            x_buf.data_ptr(), x_fresh.data_ptr(), x_buf.numel(),
+            torch.cuda.current_stream().cuda_stream,
+        )
+        assert rc == 0
+        out_dec, _ = mxfp6.qwen4_gr_decode(x_buf, down, up, schedule="auto")
+        assert torch.equal(out_dec, ref_dec)

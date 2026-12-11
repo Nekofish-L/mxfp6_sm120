@@ -252,6 +252,112 @@ def test_w6a8_moe_pdl_consumers_wait_before_reading_inputs(tmp_path):
                 mxfp6.array_gemm_w6a8_reduce_out(out, ac, acs, w2, w2s, ti, tw, sg)
             assert torch.equal(out, ref_out)
 
+    # 3. grouped_gemm_w6a8_out (CUTLASS tile_n=64, tile_n=-14/k=64, direct tile_n=0,
+    #    and TMA sb/pt tile_n=103,105, use_pdl=True):
+    #    producer delays writing expert_offsets or scale_offsets after PDL trigger
+    num_experts, n, rows = 8, 256, 64
+    eo_fresh = torch.arange(0, rows + 1, 8, device="cuda", dtype=torch.int64)
+    eo_stale = torch.zeros_like(eo_fresh)
+    eo = eo_fresh.clone()
+    for tile_n, k in ((64, 256), (-14, 64), (0, 256), (103, 256), (105, 256)):
+        act_src = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16, generator=gen) * 0.5
+        for e in range(num_experts):
+            act_src[e * 8 : (e + 1) * 8] *= float(1 << (e % 4))
+        w_src = torch.randn(num_experts * n, k, device="cuda", dtype=torch.bfloat16, generator=gen) * 0.5
+        act_vals, act_ls = mxfp6.quantize_mxfp8_logical(act_src)
+        act_s, so_fresh = mxfp6.pack_grouped_scales(act_ls, eo_fresh)
+        w = mxfp6.quantize_mxfp6(w_src)
+        wv = w.values.view(num_experts, n, k * 3 // 4)
+        act_fp8 = act_vals.view(torch.float8_e4m3fn)
+
+        ref_out = torch.empty((rows, n), device="cuda", dtype=torch.bfloat16)
+        mxfp6.grouped_gemm_w6a8_out(
+            ref_out, act_fp8, act_s, wv, w.scales, eo_fresh, so_fresh, tile_n=tile_n, use_pdl=False
+        )
+        out = torch.empty((rows, n), device="cuda", dtype=torch.bfloat16)
+
+        for _ in range(5):
+            eo.copy_(eo_stale)
+            if tile_n >= 100:
+                mxfp6.grouped_gemm_w6a8_out(
+                    out, act_fp8, act_s, wv, w.scales, eo_stale, so_fresh, tile_n=tile_n, use_pdl=False
+                )
+            out.fill_(-123.0)
+            torch.cuda.synchronize()
+            rc = lib.produce(
+                eo.data_ptr(), eo_fresh.data_ptr(), eo.numel() * 4,
+                torch.cuda.current_stream().cuda_stream,
+            )
+            assert rc == 0
+            mxfp6.grouped_gemm_w6a8_out(
+                out, act_fp8, act_s, wv, w.scales, eo, so_fresh, tile_n=tile_n, use_pdl=True
+            )
+            assert torch.equal(out, ref_out)
+
+        if tile_n in (64, 0, 105):
+            so_stale = torch.zeros_like(so_fresh)
+            so = so_fresh.clone()
+            for _ in range(5):
+                so.copy_(so_stale)
+                out.fill_(-123.0)
+                torch.cuda.synchronize()
+                rc = lib.produce(
+                    so.data_ptr(), so_fresh.data_ptr(), so.numel() * 4,
+                    torch.cuda.current_stream().cuda_stream,
+                )
+                assert rc == 0
+                mxfp6.grouped_gemm_w6a8_out(
+                    out, act_fp8, act_s, wv, w.scales, eo_fresh, so, tile_n=tile_n, use_pdl=True
+                )
+                assert torch.equal(out, ref_out)
+
+    # 4. moe_reduce_out and silu_and_mul_mxfp8_grouped_out (use_pdl=True):
+    #    producer delays writing routed_output / input after PDL trigger
+    tokens_r, topk_r, hidden_r = 8, 8, 256
+    routed_fresh = torch.randn((tokens_r * topk_r, hidden_r), device="cuda", dtype=torch.bfloat16, generator=gen)
+    routed_stale = -routed_fresh
+    routed_buf = routed_fresh.clone()
+    tw_r = torch.full((tokens_r, topk_r), 1.0 / topk_r, device="cuda", dtype=torch.float32)
+    inv_r = torch.arange(tokens_r * topk_r, device="cuda", dtype=torch.int32)
+    ref_red = torch.empty((tokens_r, hidden_r), device="cuda", dtype=torch.bfloat16)
+    mxfp6.moe_reduce_out(ref_red, routed_fresh, tw_r, inv_r, use_pdl=False)
+    out_red = torch.empty_like(ref_red)
+    for _ in range(5):
+        routed_buf.copy_(routed_stale)
+        torch.cuda.synchronize()
+        rc = lib.produce(
+            routed_buf.data_ptr(), routed_fresh.data_ptr(), routed_buf.numel(),
+            torch.cuda.current_stream().cuda_stream,
+        )
+        assert rc == 0
+        mxfp6.moe_reduce_out(out_red, routed_buf, tw_r, inv_r, use_pdl=True)
+        assert torch.equal(out_red, ref_red)
+
+    silu_fresh = torch.randn((rows, 512), device="cuda", dtype=torch.bfloat16, generator=gen)
+    silu_stale = -silu_fresh
+    silu_buf = silu_fresh.clone()
+    silu_q_ref = torch.empty((rows, 256), device="cuda", dtype=torch.uint8)
+    packed_rows_s = rows + min(rows, num_experts) * 127
+    silu_s_ref = torch.zeros((packed_rows_s * 8,), device="cuda", dtype=torch.uint8)
+    mxfp6.silu_and_mul_mxfp8_grouped_out(
+        silu_q_ref, silu_s_ref, silu_fresh, eo_fresh, so_fresh, use_pdl=False
+    )
+    silu_q = torch.empty_like(silu_q_ref)
+    silu_s = torch.zeros_like(silu_s_ref)
+    for _ in range(5):
+        silu_buf.copy_(silu_stale)
+        torch.cuda.synchronize()
+        rc = lib.produce(
+            silu_buf.data_ptr(), silu_fresh.data_ptr(), silu_buf.numel(),
+            torch.cuda.current_stream().cuda_stream,
+        )
+        assert rc == 0
+        mxfp6.silu_and_mul_mxfp8_grouped_out(
+            silu_q, silu_s, silu_buf, eo_fresh, so_fresh, use_pdl=True
+        )
+        assert torch.equal(silu_q, silu_q_ref)
+        assert torch.equal(silu_s, silu_s_ref)
+
 
 def test_w6a8_moe_select_config_sm_count_and_python_wrapper():
     """sm_count=0 must resolve to active GPU SMs and match Python wrapper."""

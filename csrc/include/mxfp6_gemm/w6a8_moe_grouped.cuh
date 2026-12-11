@@ -77,9 +77,11 @@ inline std::pair<int32_t*, MoeTileEntry*> get_tile_workspace(
 }
 
 // 1-CTA prefix-scan builder producing compact non-empty row-tiles for arbitrary num_experts.
+// Upstream-written pointers omit `__restrict__` so nvcc/ptxas does not emit .nc
+// (LDG.E.CONSTANT) loads and hoist them above `griddepcontrol.wait`.
 template <int TileRow>
 __global__ __launch_bounds__(256, 1) void prepare_moe_tiles_kernel(
-    int64_t const* __restrict__ expert_offsets,
+    int64_t const* expert_offsets,
     int num_experts,
     int32_t* __restrict__ tile_count_out,
     MoeTileEntry* __restrict__ tile_map,
@@ -308,10 +310,10 @@ template <class ElementOut, int BM, int BN, int BK, int Stages,
           int WarpM, int Warps, int WarpK = 1, bool AlongN = true>
 __global__ __launch_bounds__(Warps * 32) void moe_sb_gemm(
     const uint8_t* __restrict__ sw_bytes,
-    const uint8_t* __restrict__ sa_bytes,
-    const int64_t* __restrict__ scale_offsets,
-    const int32_t* __restrict__ tile_count_ptr,
-    const MoeTileEntry* __restrict__ tile_map,
+    const uint8_t* sa_bytes,
+    const int64_t* scale_offsets,
+    const int32_t* tile_count_ptr,
+    const MoeTileEntry* tile_map,
     ElementOut* __restrict__ out,
     int n_cols, int k, bool stream_out,
     const __grid_constant__ CUtensorMap mw,
@@ -643,9 +645,9 @@ template <class ElementOut, int BM, int BN, int BK, int Stages,
           int WarpM, int Warps, int WarpK = 1>
 __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
     const uint8_t* __restrict__ sw_bytes,
-    const uint8_t* __restrict__ sa_bytes,
-    const int64_t* __restrict__ expert_offsets,
-    const int64_t* __restrict__ scale_offsets,
+    const uint8_t* sa_bytes,
+    const int64_t* expert_offsets,
+    const int64_t* scale_offsets,
     ElementOut* __restrict__ out,
     int n_cols, int k,
     const __grid_constant__ CUtensorMap mw,
@@ -998,11 +1000,11 @@ template <class ElementOut, int BM, int BN, int Stages, int WarpM, int WarpN,
           int GroupSize, bool AlongM, int MinBlocks = 1>
 __global__ __launch_bounds__(WarpM * WarpN * 32, MinBlocks)
 void moe_pt_gemm(
-    const uint8_t* __restrict__ sa_bytes,
+    const uint8_t* sa_bytes,
     const uint8_t* __restrict__ sw_bytes,
-    const int64_t* __restrict__ scale_offsets,
-    const int32_t* __restrict__ tile_count_ptr,
-    const MoeTileEntry* __restrict__ tile_map,
+    const int64_t* scale_offsets,
+    const int32_t* tile_count_ptr,
+    const MoeTileEntry* tile_map,
     ElementOut* __restrict__ out,
     int n_cols, int k, bool stream_a, bool stream_out,
     const __grid_constant__ CUtensorMap map_a,

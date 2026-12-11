@@ -7011,72 +7011,73 @@ __global__ void prepare_grouped_w6a8_metadata(
     typename Kernel::StrideD* stride_d,
     typename Kernel::LayoutSFA* layout_sfa,
     typename Kernel::LayoutSFB* layout_sfb) {
-  int const group = blockIdx.x * blockDim.x + threadIdx.x;
-  if (group >= group_count) {
-    return;
+  if constexpr (UsePdl) {
+    cutlass::arch::wait_on_dependent_grids();
   }
-
-  int expert = group;
-  bool found = true;
-  if (group_count < num_experts) {
-    found = false;
-    int active_index = 0;
-    for (int candidate = 0; candidate < num_experts; ++candidate) {
-      if (expert_offsets[candidate + 1] > expert_offsets[candidate]) {
-        if (active_index == group) {
-          expert = candidate;
-          found = true;
-          break;
+  int const group = blockIdx.x * blockDim.x + threadIdx.x;
+  if (group < group_count) {
+    int expert = group;
+    bool found = true;
+    if (group_count < num_experts) {
+      found = false;
+      int active_index = 0;
+      for (int candidate = 0; candidate < num_experts; ++candidate) {
+        if (expert_offsets[candidate + 1] > expert_offsets[candidate]) {
+          if (active_index == group) {
+            expert = candidate;
+            found = true;
+            break;
+          }
+          ++active_index;
         }
-        ++active_index;
+      }
+      if (!found) {
+        expert = 0;
       }
     }
-    if (!found) {
-      expert = 0;
-    }
+    int64_t const row_start = expert_offsets[expert];
+    int64_t const row_end = expert_offsets[expert + 1];
+    int const rows =
+        found ? static_cast<int>(row_end - row_start) : 0;
+    auto problem = cute::make_shape(n, rows, k, 1);
+    auto scale_problem =
+        cute::make_shape(n, rows, max(k, 128), 1);
+
+    problem_shapes[group] = cute::make_shape(n, rows, k);
+    ptr_a[group] = reinterpret_cast<typename Kernel::ElementA const*>(
+        weight + static_cast<int64_t>(expert) * n * k * 3 / 4);
+    ptr_b[group] = reinterpret_cast<typename Kernel::ElementB const*>(
+        activation + row_start * k);
+    ptr_sfa[group] = reinterpret_cast<typename Kernel::ElementSF const*>(
+        weight_scales +
+        static_cast<int64_t>(expert) * n *
+        ((k / 32 + kScaleGroupsPerAtom - 1) /
+         kScaleGroupsPerAtom * kScaleGroupsPerAtom));
+    ptr_sfb[group] = reinterpret_cast<typename Kernel::ElementSF const*>(
+        activation_scales +
+        scale_offsets[expert] *
+        ((k / 32 + kScaleGroupsPerAtom - 1) /
+         kScaleGroupsPerAtom * kScaleGroupsPerAtom));
+    ptr_d[group] = output + row_start * n;
+
+    stride_a[group] = cutlass::make_cute_packed_stride(
+        typename Kernel::StrideA{}, cute::make_shape(n, k, 1));
+    stride_b[group] = cutlass::make_cute_packed_stride(
+        typename Kernel::StrideB{}, cute::make_shape(rows, k, 1));
+    stride_c[group] = cutlass::make_cute_packed_stride(
+        typename Kernel::StrideC{}, cute::make_shape(n, rows, 1));
+    stride_d[group] = cutlass::make_cute_packed_stride(
+        typename Kernel::StrideD{}, cute::make_shape(n, rows, 1));
+    layout_sfa[group] =
+        Kernel::BlockScaledConfig::tile_atom_to_shape_SFA(
+            scale_problem);
+    layout_sfb[group] =
+        Kernel::BlockScaledConfig::tile_atom_to_shape_SFB(
+            scale_problem);
   }
-  int64_t const row_start = expert_offsets[expert];
-  int64_t const row_end = expert_offsets[expert + 1];
-  int const rows =
-      found ? static_cast<int>(row_end - row_start) : 0;
-  auto problem = cute::make_shape(n, rows, k, 1);
-  auto scale_problem =
-      cute::make_shape(n, rows, max(k, 128), 1);
-
-  problem_shapes[group] = cute::make_shape(n, rows, k);
-  ptr_a[group] = reinterpret_cast<typename Kernel::ElementA const*>(
-      weight + static_cast<int64_t>(expert) * n * k * 3 / 4);
-  ptr_b[group] = reinterpret_cast<typename Kernel::ElementB const*>(
-      activation + row_start * k);
-  ptr_sfa[group] = reinterpret_cast<typename Kernel::ElementSF const*>(
-      weight_scales +
-      static_cast<int64_t>(expert) * n *
-      ((k / 32 + kScaleGroupsPerAtom - 1) /
-       kScaleGroupsPerAtom * kScaleGroupsPerAtom));
-  ptr_sfb[group] = reinterpret_cast<typename Kernel::ElementSF const*>(
-      activation_scales +
-      scale_offsets[expert] *
-      ((k / 32 + kScaleGroupsPerAtom - 1) /
-       kScaleGroupsPerAtom * kScaleGroupsPerAtom));
-  ptr_d[group] = output + row_start * n;
-
-  stride_a[group] = cutlass::make_cute_packed_stride(
-      typename Kernel::StrideA{}, cute::make_shape(n, k, 1));
-  stride_b[group] = cutlass::make_cute_packed_stride(
-      typename Kernel::StrideB{}, cute::make_shape(rows, k, 1));
-  stride_c[group] = cutlass::make_cute_packed_stride(
-      typename Kernel::StrideC{}, cute::make_shape(n, rows, 1));
-  stride_d[group] = cutlass::make_cute_packed_stride(
-      typename Kernel::StrideD{}, cute::make_shape(n, rows, 1));
-  layout_sfa[group] =
-      Kernel::BlockScaledConfig::tile_atom_to_shape_SFA(
-          scale_problem);
-  layout_sfb[group] =
-      Kernel::BlockScaledConfig::tile_atom_to_shape_SFB(
-          scale_problem);
   if constexpr (UsePdl) {
+    __syncthreads();
     if (threadIdx.x == 0) {
-      cutlass::arch::wait_on_dependent_grids();
       cutlass::arch::launch_dependent_grids();
     }
   }
