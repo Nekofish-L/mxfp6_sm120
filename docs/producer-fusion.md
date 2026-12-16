@@ -102,6 +102,10 @@ res_out, mixed, x_fp8, x_sf, injection, se_gate = qwen4_gr_forward(
 2. **Mid-batch (`129 <= M <= 256`, 4-Launch Hybrid PDL)**: custom Split-K `down + inject` emitting CUTLASS-packed `h_sf` -> CUTLASS TMA Cooperative `up` -> vectorized `gate_mix + MXFP8 + se_gate`.
 3. **Prefill (`M > 256`, 5-Launch CUTLASS TMA + Fused Glue PDL)**: L2-resident 1024-token chunking (`kL2ChunkM=1024`, aligned to 128-row scale tiles) combining zero-spill 4-CTA/tok `combine_norm_quant_inject` -> CUTLASS Stream-K Split-K `down` -> `silu_quant_h_and_inj` -> CUTLASS TMA Cooperative `up` -> `gate_mix + MXFP8 + se_gate`.
 
+For prefill injection, the four CTA partials are reduced in a fixed order by
+`silu_quant_h_and_inj`. This avoids schedule-dependent FP32 atomic addition;
+the result can differ from older builds that used atomic addition.
+
 All outputs (`x_fp8`, `x_sf`) match `mxfp6.quantize_mxfp8(mixed)` bit-exactly (`torch.equal`), including initialized UE8M0 padding bytes (127), and support changing-input CUDA Graph replay via self-resetting atomic counters and Stream-K barrier reinitialization.
 
 `benchmarks/benchmark_qwen4_gr.py` benchmarks all 81 real GR weight stations from `--model` vs `--bf16-gr` in both post-norm mode and full end-to-end mode (`--full`).

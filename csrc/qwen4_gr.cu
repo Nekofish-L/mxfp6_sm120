@@ -248,7 +248,7 @@ __global__ void quant_xn_logical_kernel(const BFloat* xn,
 }
 
 // ============================================================================
-// Stage A2 (Large-M): 4 CTAs/token combine_norm + CUTLASS-packed quant_xn + lock-free atomic inject
+// Stage A2 (Large-M): 4 CTAs/token combine_norm + packed quant_xn + inject partials
 // ZERO register spill (8 BF16/thread), ZERO __threadfence()!
 // ============================================================================
 template <bool HasCombine, bool HasPrevInj, bool HasInject, bool Pdl, bool PeerReduced>
@@ -263,7 +263,7 @@ __device__ __forceinline__ void combine_norm_quant_inject_row(
     BFloat* xn_out,
     uint8_t* __restrict__ xn_fp8,
     uint8_t* __restrict__ xn_sf_packed,
-    float* __restrict__ inj_f32,  // [M, 4], zero-init & reset by K3
+    float* __restrict__ inj_f32,  // [M, Streams, Streams] partials
     float eps,
     int m) {
   int tid = threadIdx.x;
@@ -384,7 +384,7 @@ __device__ __forceinline__ void combine_norm_quant_inject_row(
       float sum = 0.f;
 #pragma unroll
       for (int w = 0; w < 8; ++w) sum += s_inj[w][lane];
-      atomicAdd(&inj_f32[t * 4 + lane], sum);
+      inj_f32[(t * Streams + s) * Streams + lane] = sum;
     }
   }
 }
@@ -400,7 +400,7 @@ __global__ void combine_norm_quant_inject_4cta_kernel(
     BFloat* xn_out,
     uint8_t* __restrict__ xn_fp8,
     uint8_t* __restrict__ xn_sf_packed,
-    float* __restrict__ inj_f32,  // [M, 4], zero-init & reset by K3
+    float* __restrict__ inj_f32,  // [M, Streams, Streams] partials
     float eps,
     int m) {
   combine_norm_quant_inject_row<HasCombine, HasPrevInj, HasInject, Pdl, false>(
@@ -455,7 +455,7 @@ __global__ void tp2_combine_norm_quant_inject(
     BFloat* xn_out,
     uint8_t* __restrict__ xn_fp8,
     uint8_t* __restrict__ xn_sf_packed,
-    float* __restrict__ inj_f32,  // [M, 4], zero-init & reset by K3
+    float* __restrict__ inj_f32,  // [M, Streams, Streams] partials
     float eps,
     int m) {
   constexpr int lanes = Hidden / 8;
@@ -1310,9 +1310,11 @@ __global__ void silu_quant_h_and_inj_kernel(const BFloat* d_in,
 
   if constexpr (HasInject) {
     if (tid < 4) {
-      float v = inj_f32[t * 4 + tid];
+      float v = 0.f;
+#pragma unroll
+      for (int s = 0; s < Streams; ++s)
+        v += inj_f32[(t * Streams + s) * Streams + tid];
       inj_logits[t * 4 + tid] = __float2bfloat16_rn(v);
-      inj_f32[t * 4 + tid] = 0.f;
     }
   }
 
@@ -1456,7 +1458,7 @@ struct Scratch {
     down_counters = at::zeros({8192}, i32);
     inj_partials = at::empty({std::max(new_cap, 256) * 8 * 4}, f32);
     inj_counters = at::zeros({std::max(new_cap, 256)}, i32);
-    inj_f32 = at::zeros({new_cap, Streams}, f32);
+    inj_f32 = at::empty({new_cap, Streams, Streams}, f32);
     se_partials = at::empty({new_cap, 64}, f32);
     se_counters = at::zeros({new_cap}, i32);
     xn_bf16 = at::empty({new_cap, Input}, bf_opts);
@@ -1912,7 +1914,7 @@ fused_gr_forward(
           d_ptr, cm, Rank, Input, sc.cutlass_ws.data_ptr<uint8_t>(), sc.cutlass_ws.numel(),
           sms, 4, true, stream);
 
-    // K3: silu_quant_h_and_inj (converts inj_f32 -> BF16 & self-resets!)
+    // K3: silu_quant_h_and_inj (reduces injection partials in stream order)
     if (hi)
       launch_pdl(true, silu_quant_h_and_inj_kernel<true, true>, dim3(cm), 256, 0, stream,
                  d_ptr, sc.inj_f32.data_ptr<float>(), h_fp8_ptr, h_sf_ptr, logits_c, cm);

@@ -58,12 +58,12 @@ Per-component timings (`build/qwen4-gr-check/baseline_breakdown.csv`) and `ncu` 
 
 ## 3. Kernel Fusion Boundary Analysis (B0–B7)
 
-We systematically evaluated every candidate fusion boundary upstream, internally, and downstream:
+We systematically evaluated every candidate fusion boundary upstream, internally, and downstream. The measurements below predate the fixed-order injection reduction now used for `M > 256`:
 
 | Boundary | Candidate Fusion | Decision | Measured / Architectural Justification |
 |---|---|---|---|
 | **B0** (Upstream) | Fuse `o_proj`/`out_proj` + `hc_combine_norm` | **DO NOT FUSE** | `RMSNorm` requires a full `D=2048` reduction incompatible with N-tiled GEMM epilogues; fusing only `combine` increases traffic from 56 -> 64 KiB/tok and breaks TP=2 `AllReduce` between `o_proj` and residual combine. |
-| **B1** (Upstream) | Fuse `hc_combine_norm` + `quant_xn` | **ALWAYS FUSE** | Eliminates `quant_xn` launch (1.46–11.9 µs) and avoids reloading BF16 `xn` (`16 KiB/tok`). At `M ≤ 128`, keep `W_inject` **out** of K1 so `4*M` CTAs stay ultra-fast (~1.1 µs) and trigger PDL early. At `M > 256`, fuse `W_inject` into 4-CTA/tok K1 using lock-free `atomicAdd` into `inj_f32` (8 BF16/thread -> zero register spill, zero `__threadfence()`). |
+| **B1** (Upstream) | Fuse `hc_combine_norm` + `quant_xn` | **ALWAYS FUSE** | Eliminates `quant_xn` launch (1.46–11.9 µs) and avoids reloading BF16 `xn` (`16 KiB/tok`). At `M ≤ 128`, keep `W_inject` **out** of K1 so `4*M` CTAs stay ultra-fast (~1.1 µs) and trigger PDL early. At `M > 256`, fuse `W_inject` into 4-CTA/tok K1; each CTA writes a partial that K3 reduces in a fixed order. |
 | **B2** (Internal) | 1-Launch Cooperative vs **3-Launch PDL** (`M ≤ 128`) | **3-LAUNCH PDL** | Measured on 81 weights: **6.62 vs 9.81 µs at M=1**, **6.81 vs 10.32 µs at M=8**. Eliminates 2–3× `grid.sync()` (~3.5 µs), lets each phase pick its optimal grid (`4*M` -> `(8*SP+8, m_tiles)` -> `(64, m_tiles)`), and PDL overlaps weight prefetching across K1->K2->K3 saving **0.80–1.38 µs**. |
 | **B3** (Internal) | Fuse `down` + parallel Tensor Core `inject` + atomic `reduce + /4 + SiLU + quant_h` | **FUSE (`M ≤ 256`)** | `TileN=32` matches MXFP8 group width exactly so the last arriving Split-K CTA does warp-shuffle `quantize_warp32(SiLU(z/4))` in-register—`z [M,256]` never hits DRAM. 8 parallel CTAs compute BF16 `inject` via `mma.sync.aligned.m16n8k16` (replacing scalar loop cut M=16 from 13.48 -> 9.05 µs). |
 | **B4 / B5** (Internal) | Stream-interleaved `W_up` (`[2048, 4]`) + register-only `gate_mix` | **FUSE (`M ≤ 128`)** | Reordering `W_up` at load time from `[4, 2048]` to `[2048, 4]` places all 4 streams of 4 channels inside one warp -> 2-shuffle (`xor 4`, `xor 8`) reduction in registers, zero gate SMEM transpose, and `g [M, 8192]` is **never materialized**! |
@@ -92,9 +92,9 @@ M <= 128 (Regime 1: 3-Launch PDL)
 
 M > 256 (Regime 3: 5-Launch CUTLASS TMA + Fused Glue PDL, L2-Chunked at kL2ChunkM=1024)
   for m0 = 0; m0 < M; m0 += 1024:       // keeps active working set ~60 MiB < 96 MiB L2; exact 128-row scale boundary!
-    K1: combine_norm_quant_inject_4cta  [grid = 4*cm]        (zero-spill 8 BF16/thr, lock-free atomicAdd inj_f32, packed xn_sf)
+    K1: combine_norm_quant_inject_4cta  [grid = 4*cm]        (zero-spill 8 BF16/thr, injection partials, packed xn_sf)
     K2: CUTLASS DownSwappedSK128x32/64  [Stream-K SplitK=4]  (fixes 4-CTA starvation -> full 170 SM utilization!)
-    K3: silu_quant_h_and_inj            [grid = cm]          (SiLU + packed h_sf + converts/resets inj_f32)
+    K3: silu_quant_h_and_inj            [grid = cm]          (SiLU + packed h_sf + fixed-order injection reduction)
     K4: CUTLASS UpNormalCoop128x128     [TMA Cooperative]
     K5: gate_mix_quant_fast             [grid = 2*cm]        (B6 bit-exact MXFP8 + B7 se_gate)
 ```

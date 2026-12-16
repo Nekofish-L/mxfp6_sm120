@@ -148,6 +148,45 @@ def test_forward_graph_and_bitexact_mxfp8(weights, m, with_combine, with_se_gate
         assert torch.equal(sf_out, qt.scales.view(torch.uint8))
 
 
+def test_large_forward_injection_is_reproducible_under_concurrent_work(
+    weights, monkeypatch
+):
+    """The four injection partials must be combined in a fixed order."""
+    monkeypatch.setenv("MXFP6_AUTOTUNE", "off")
+    (_, down, down_cutlass), (_, up, up_cutlass) = weights
+    res = torch.ones((320, 8192), device="cuda", dtype=torch.bfloat16)
+    norm = torch.zeros(8192, device="cuda", dtype=torch.bfloat16)
+    injection = torch.zeros((4, 8192), device="cuda", dtype=torch.bfloat16)
+    for stream, value in enumerate((16777216.0, 1.0, -16777216.0, 1.0)):
+        injection[0, stream * 2048] = value
+    kwargs = dict(
+        injection_weight=injection,
+        down_cutlass=down_cutlass,
+        up_cutlass=up_cutlass,
+        schedule="auto",
+    )
+    mxfp6.qwen4_gr_forward(res, norm, down, up, **kwargs)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = mxfp6.qwen4_gr_forward(res, norm, down, up, **kwargs)
+
+    a = torch.randn((1024, 1024), device="cuda", dtype=torch.float16)
+    b = torch.randn_like(a)
+    noise_out = torch.empty_like(a)
+    noise_stream = torch.cuda.Stream()
+    copies = []
+    for _ in range(50):
+        with torch.cuda.stream(noise_stream):
+            torch.mm(a, b, out=noise_out)
+        graph.replay()
+        copies.append(out[4].clone())
+    torch.cuda.synchronize()
+    for value in copies:
+        assert torch.equal(value[:, 0], torch.ones_like(value[:, 0]))
+        assert torch.count_nonzero(value[:, 1:]) == 0
+
+
 def test_compile_and_input_validation(weights):
     (_, down, _), (_, up, _) = weights
     x = torch.ones(2, 8192, device="cuda", dtype=torch.bfloat16)
@@ -204,8 +243,7 @@ def _check_tp2_graphs(rank, store_path):
             return torch.randn(*shape, dtype=torch.bfloat16, device=device)
 
         w = bf(8192)
-        # One nonzero coefficient per injected branch makes the FP32 atomic
-        # reduction exact, independently of which CTA wins the race.
+        # One nonzero coefficient per injected branch makes the reduction exact.
         iw = torch.zeros(4, 8192, device=device, dtype=w.dtype)
         iw[:, 91] = 1
         cases = {}
