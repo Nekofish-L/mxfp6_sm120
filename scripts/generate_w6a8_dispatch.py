@@ -33,6 +33,9 @@ def evaluate_policy(
     pf = policy["prefill"]
 
     nps = float(n) / float(s)
+    # A short, narrow down projection fits a single K=512 tile. Avoid
+    # Stream-K setup and use smaller M tiles to fill the available SMs.
+    narrow_k512 = k == 512 and nps < dec["k512_narrow_nps"]
 
     # ---- Regime 1: Priority Decode & Small-Batch (M <= 64) ----
     if m <= dec["m_tiny_max"]:
@@ -50,6 +53,8 @@ def evaluate_policy(
         return t["sb_64x8_k512_wk2"]
 
     if m <= dec["m_small_max"]:
+        if narrow_k512:
+            return t["sb_32x16_k512_wk2"]
         if k <= dec["short_k_max"]:
             return t["sb_64x32_k256_wk1"]
         if nps < dec["m16_med_nps"]:
@@ -70,6 +75,8 @@ def evaluate_policy(
         return t["sb_64x32_k256_wk1"]
 
     if m <= dec["m_max"]:
+        if narrow_k512:
+            return t["sb_64x16_k256_wk1"]
         if k <= dec["short_k_max"]:
             return t["pt_32x128_an"]
         if nps < dec["m64_narrow_nps"]:
@@ -89,6 +96,8 @@ def evaluate_policy(
 
     # ---- Regime 2: Transition Batch (65 <= M <= 128) ----
     if m <= tr["m_max"]:
+        if narrow_k512:
+            return t["sb_64x32_k256_wk1"]
         if k <= tr["short_k_max"]:
             if m <= tr["m_mid96_max"]:
                 return t["pt_32x128_an"]
@@ -315,6 +324,7 @@ inline W6A8PolicyConfig select_config(int64_t m, int64_t n, int64_t k,
   const int64_t s = sm_count > 0 ? sm_count : default_policy_sm_count;
   const double sd = static_cast<double>(s);
   const double nps = static_cast<double>(n) / sd;
+  const bool narrow_k512 = k == 512 && nps < {flt(dec["k512_narrow_nps"])};
 
   // ---- Regime 1: Priority Decode & Small-Batch (M <= {int(dec["m_max"])}) ----
   if (m <= {int(dec["m_tiny_max"])}) {{
@@ -336,6 +346,7 @@ inline W6A8PolicyConfig select_config(int64_t m, int64_t n, int64_t k,
   }}
 
   if (m <= {int(dec["m_small_max"])}) {{
+    if (narrow_k512) return {lit("sb_32x16_k512_wk2")};
     if (k <= {int(dec["short_k_max"])}) {{
       return {lit("sb_64x32_k256_wk1")};
     }}
@@ -365,6 +376,7 @@ inline W6A8PolicyConfig select_config(int64_t m, int64_t n, int64_t k,
   }}
 
   if (m <= {int(dec["m_max"])}) {{
+    if (narrow_k512) return {lit("sb_64x16_k256_wk1")};
     if (k <= {int(dec["short_k_max"])}) {{
       return {lit("pt_32x128_an")};
     }}
@@ -389,6 +401,7 @@ inline W6A8PolicyConfig select_config(int64_t m, int64_t n, int64_t k,
 
   // ---- Regime 2: Transition Batch ({int(dec["m_max"]) + 1} <= M <= {int(tr["m_max"])}) ----
   if (m <= {int(tr["m_max"])}) {{
+    if (narrow_k512) return {lit("sb_64x32_k256_wk1")};
     if (k <= {int(tr["short_k_max"])}) {{
       if (m <= {int(tr["m_mid96_max"])}) {{
         return {lit("pt_32x128_an")};

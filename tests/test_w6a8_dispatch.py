@@ -39,6 +39,7 @@ def test_w6a8_policy_sha_and_cpp_python_parity():
         3584, 4096, 4608, 5120, 5632, 6144, 6656, 7168, 7680, 8192,
     ]
     nks = [
+        (1024, 2048), (2048, 512), (9216, 2048), (12288, 2048),
         (512, 2048), (2048, 256), (2048, 2048), (2048, 6144),
         (2560, 4096), (2560, 9216), (4096, 4096), (4096, 12288),
         (5120, 3072), (5120, 8704), (7168, 5120), (8192, 5120),
@@ -159,3 +160,24 @@ def test_w6a8_autotune_skips_redundant_swizzle_sweep():
         expected = len(autotune.SWIZZLES) if kid in autotune.CUTLASS_CONFIG_IDS else 1
         assert counts[kid] == expected
 
+
+
+@pytest.mark.parametrize("m,n,k,expected_id", [
+    (16, 2048, 512, 4),
+    (32, 1024, 2048, 4),
+    (64, 2048, 512, 5),
+    (96, 2048, 512, 7),
+    (128, 2048, 512, 7),
+])
+def test_qwen4_shared_expert_dispatch(m, n, k, expected_id):
+    torch.manual_seed(7)
+    for stream_k in (True, False):
+        config = mxfp6.select_w6a8_config(m, n, k, sm_count=170, stream_k=stream_k)
+        assert config.config_id == expected_id
+    a = mxfp6.quantize_mxfp8(torch.randn(m, k, device="cuda", dtype=torch.bfloat16))
+    b = mxfp6.quantize_mxfp6(torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.02)
+    result = mxfp6.gemm_w6a8(a, b, out_dtype=torch.bfloat16, config=config)
+    reference = mxfp6.gemm_w6a8(
+        a, b, out_dtype=torch.bfloat16, config=mxfp6.W6A8Config(15, 1, 0)
+    )
+    torch.testing.assert_close(result, reference, rtol=1e-2, atol=1e-3)

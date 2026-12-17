@@ -640,9 +640,9 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_gemm(
 }
 
 // Direct-grid swapped kernel (`moe_sb_direct`): ZERO prepare_moe_tiles launch!
-// Ideal for M <= 64 (saves ~1.5 us per GEMM call). Grid = (tiles_w, num_experts).
+// Grid Y enumerates experts, or candidate route starts for sparse decode.
 template <class ElementOut, int BM, int BN, int BK, int Stages,
-          int WarpM, int Warps, int WarpK = 1>
+          int WarpM, int Warps, int WarpK = 1, bool Sparse = false>
 __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
     const uint8_t* __restrict__ sw_bytes,
     const uint8_t* sa_bytes,
@@ -656,11 +656,29 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
   mxfp_common::dependent_prologue(pdl);
 
-  const int expert = blockIdx.y;
-  const int64_t row_start = expert_offsets[expert];
-  const int expert_rows = static_cast<int>(expert_offsets[expert + 1] - row_start);
-  if (expert_rows <= 0) {
-    return;
+  int expert = blockIdx.y;
+  int64_t row_start;
+  int expert_rows;
+  if constexpr (Sparse) {
+    // One candidate per routed row. Locate the enclosing expert using two
+    // warp ballots over the 256 sorted end offsets, skipping empty experts.
+    int const lane = threadIdx.x & 31;
+    int const route = blockIdx.y;
+    int const group = __popc(__ballot_sync(0xffffffffu,
+        expert_offsets[(lane + 1) * 8] <= route));
+    if (group == 32) return;  // unused rows after expert mapping
+    int const offset = static_cast<int>(expert_offsets[group * 8 + min(lane, 8)]);
+    int const index = __popc(__ballot_sync(0xffffffffu,
+        lane < 8 && offset <= route)) - 1;
+    expert = group * 8 + index;
+    row_start = __shfl_sync(0xffffffffu, offset, index);
+    expert_rows = __shfl_sync(0xffffffffu, offset, index + 1) - row_start;
+    // The first row owns the whole expert, including any further BN tiles.
+    if (route != row_start) return;
+  } else {
+    row_start = expert_offsets[expert];
+    expert_rows = static_cast<int>(expert_offsets[expert + 1] - row_start);
+    if (expert_rows <= 0) return;
   }
 
   extern __shared__ __align__(1024) uint8_t storage[];
@@ -1393,7 +1411,12 @@ void launch_moe_sb_direct_typed(
   static_assert(Bytes <= 99 * 1024, "moe_sb_direct exceeds SM120 99 KiB smem limit");
 
   auto stream = at::cuda::getCurrentCUDAStream(device_index);
-  auto fn = moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK>;
+  // Below one routed row per four experts, skipping empty CTAs repays
+  // the two offset lookups. Keep the short-K TP2 down projection unchanged.
+  bool const sparse = num_experts == 256 && total_rows < 64 && k >= 512;
+  auto fn = sparse
+      ? moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK, true>
+      : moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK>;
   struct SmemTag {};
   mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, device_index);
 
@@ -1403,7 +1426,7 @@ void launch_moe_sb_direct_typed(
       const_cast<void*>(activation.data_ptr()), total_rows, k, BN, BK);
 
   int const tiles_w = (n_cols + BM - 1) / BM;
-  dim3 const grid(tiles_w, num_experts, 1);
+  dim3 const grid(tiles_w, sparse ? total_rows : num_experts, 1);
 
   auto err = mxfp_common::launch_dependent_kernel(
       use_pdl, fn, grid, Warps * 32, Bytes, stream,

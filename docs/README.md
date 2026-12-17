@@ -25,6 +25,7 @@
 | [vLLM 0.34 throughput](performance.md#vllm-034-throughput) and [precision](https://github.com/troycheng/vllm-mach/blob/v0.4.0/docs/installation.md#vllm-034-qualification) | Eight serving points across five Mach profiles |
 | [vLLM 0.33 concurrency curves](performance.md#vllm-0330-concurrency-curves) and [protocol](data/evidence-vllm033/README.md) | Per-concurrency throughput and precision |
 | [Kernel benchmarks](benchmarks.md) | Native Dense GEMM and complete TP2 MoE layer |
+| [Qwen4 TP1](qwen4-tp1.md) | Decode routing, cache controls, shared GEMM and single-GPU generation |
 | [Qwen3.8-27B](qwen38-27b.md) | FP8/MXFP6/NVFP4 fidelity and capacity |
 | [Dual measurements](mxfp8-dual.md#performance-and-activation-fidelity) | Synthetic and real activations; cache-dependent latency and approximation error |
 | [PDL measurements](mxfp8.md#pdl-measurements) | Incremental launch-mode HTTP and dependency-chain comparisons |

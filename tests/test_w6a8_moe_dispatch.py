@@ -396,3 +396,45 @@ def test_w6a8_moe_rejects_legacy_dead_tile_n(bad_tile_n):
         mxfp6.grouped_gemm_w6a8_out(out, act, act_s, w, ws, eo, so, tile_n=bad_tile_n)
 
 
+
+
+@pytest.mark.parametrize("k,rows", [(512, 8), (2048, 32), (512, 63), (512, 64)])
+@pytest.mark.parametrize("use_pdl", [False, True])
+def test_sparse_decode_graph_replay(k, rows, use_pdl):
+    """Change expert ownership at replay, including hot experts and empty groups."""
+    torch.manual_seed(123)
+    n = 128
+    src = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
+    a, logical = mxfp6.quantize_mxfp8_logical(src)
+    w = mxfp6.quantize_mxfp6(
+        torch.randn(256 * n, k, device="cuda", dtype=torch.bfloat16) * 0.05
+    )
+    weight = w.values.view(256, n, -1)
+    out = src.new_empty(rows, n)
+    ref = torch.empty_like(out)
+    eo = torch.empty(257, device="cuda", dtype=torch.int64)
+    so = torch.empty_like(eo)
+    scales = logical.new_empty(rows * 128 * (k // 32))
+
+    def run(output, tile_n):
+        mxfp6.grouped_gemm_w6a8_out(
+            output, a, scales, weight, w.scales, eo, so,
+            tile_n=tile_n, use_pdl=use_pdl,
+        )
+
+    graph = torch.cuda.CUDAGraph()
+    for i, experts in enumerate(([0, 7, 8, 15, 16, 247, 248, 255], [255], [31, 32, 224])):
+        ids = torch.tensor(experts, device="cuda")[torch.arange(rows, device="cuda") % len(experts)]
+        eo[0] = 0
+        eo[1:] = ids.bincount(minlength=256).cumsum(0)
+        packed, offsets = mxfp6.pack_grouped_scales(logical, eo)
+        so.copy_(offsets)
+        scales[:packed.numel()].copy_(packed.flatten())
+        run(ref, 64)
+        if i == 0:
+            run(out, 0)
+            with torch.cuda.graph(graph):
+                run(out, 0)
+        out.fill_(float("nan"))
+        graph.replay()
+        torch.testing.assert_close(out, ref, rtol=2e-3, atol=1e-2)
