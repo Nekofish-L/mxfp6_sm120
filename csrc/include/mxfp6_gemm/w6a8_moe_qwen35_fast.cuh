@@ -405,27 +405,27 @@ void router_quant_fast_kernel(
 //    4 warps (128 threads), 38 KiB SMEM -> 2 CTAs/SM = 340 concurrent CTAs!
 // ============================================================================
 
-template <int Tokens, int Splits, bool IncludeShared, bool SeparateShared>
+template <int Tokens, int Splits, bool IncludeShared, bool SeparateShared, int Inter = kInter>
 __global__ __launch_bounds__(128, 2)
 void w1_splitk_silu_tma_kernel(
-    uint8_t const* __restrict__ activation,
-    uint8_t const* __restrict__ logical_scales,
+    uint8_t const* activation,
+    uint8_t const* logical_scales,
     uint8_t const* __restrict__ weight_scales,
     uint8_t const* __restrict__ shared_weight_scales,
-    int32_t const* __restrict__ topk_ids,
+    int32_t const* topk_ids,
     uint8_t* __restrict__ output,
     uint8_t* __restrict__ output_scales,
     const __grid_constant__ CUtensorMap mw,
     const __grid_constant__ CUtensorMap mw_shared) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-  cutlass::arch::wait_on_dependent_grids();
-
+  static_assert(Inter == 256 || Inter == 512);
+  constexpr int kGateUpDim = 2 * Inter;
   constexpr int kBM = 64;       // 32 gate + 32 up
   constexpr int kPairs = 32;
   constexpr int kBN = 8;
   constexpr int kBK = 256;
   constexpr int kStages = 2;
-  constexpr int kPairBlocks = kInter / kPairs;  // 8
+  constexpr int kPairBlocks = Inter / kPairs;  // 8 or 16
   constexpr int kRoutesPerToken = IncludeShared ? 9 : 8;
   constexpr int kSplitK = kHidden / Splits;
   constexpr int kIters = kSplitK / kBK;
@@ -434,6 +434,30 @@ void w1_splitk_silu_tma_kernel(
   constexpr int kStageSF = kBM * (kBK / 32);   // 512
   constexpr int kStageBytes = ((kStageA + kStageB + kStageSF) + 1023) / 1024 * 1024;  // 19456
   constexpr uint32_t kTxPerHalf = (kPairs * kBK * 3) / 4;  // 6144 bytes
+
+  int const tid = static_cast<int>(threadIdx.x);
+  int const warp = tid >> 5;
+  int const lane = tid & 31;
+  int const row_in_atom = lane >> 2;
+
+  extern __shared__ __align__(1024) uint8_t storage[];
+  __shared__ uint64_t barriers[kStages];
+  __shared__ float smem_partial[kBM];
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < kStages; ++s) mbarrier_init(&barriers[s], 1);
+    cutlass::arch::fence_barrier_init();
+  }
+  // Zero activation SMEM rows 1..7 before PDL wait, overlapping with upstream producer.
+  for (int s = 0; s < kStages; ++s) {
+    uint8_t* sb = storage + s * kStageBytes + kStageA;
+    for (int v = tid; v < kStageB / 16; v += 128) {
+      *reinterpret_cast<uint4*>(sb + v * 16) = uint4{0, 0, 0, 0};
+    }
+  }
+  __syncthreads();
+
+  cutlass::arch::wait_on_dependent_grids();
 
   int const work = static_cast<int>(blockIdx.x);
   int const split = work % Splits;
@@ -447,35 +471,11 @@ void w1_splitk_silu_tma_kernel(
   if (expert < 0 || expert >= kNumExperts) expert = 0;
 
   int const pair_block = pair_group * kPairs;
-  int const tid = static_cast<int>(threadIdx.x);
-  int const warp = tid >> 5;
-  int const lane = tid & 31;
-  int const row_in_atom = lane >> 2;
-
   uint8_t const* expert_sw = (SeparateShared && shared_route)
       ? shared_weight_scales
-      : weight_scales + static_cast<int64_t>(expert) * kGateUp * 64;
+      : weight_scales + static_cast<int64_t>(expert) * kGateUpDim * 64;
   uint8_t const* source_act = activation + token * kHidden;
   uint8_t const* source_scales = logical_scales + token * 64;
-
-  extern __shared__ __align__(1024) uint8_t storage[];
-  __shared__ uint64_t barriers[kStages];
-  __shared__ float smem_partial[kBM];
-  if (tid == 0) {
-#pragma unroll
-    for (int s = 0; s < kStages; ++s) mbarrier_init(&barriers[s], 1);
-    cutlass::arch::fence_barrier_init();
-  }
-  __syncthreads();
-
-  // Zero activation SMEM rows 1..7 once (only row 0 is active!)
-  for (int s = 0; s < kStages; ++s) {
-    uint8_t* sb = storage + s * kStageBytes + kStageA;
-    for (int v = tid; v < kStageB / 16; v += 128) {
-      *reinterpret_cast<uint4*>(sb + v * 16) = uint4{0, 0, 0, 0};
-    }
-  }
-  __syncthreads();
 
   uint64_t const hint_w = (Tokens > 1 && shared_route)
       ? uint64_t(cute::TMA::CacheHintSm90::EVICT_NORMAL)
@@ -490,16 +490,16 @@ void w1_splitk_silu_tma_kernel(
       if constexpr (SeparateShared) {
         if (shared_route) {
           cute::SM90_TMA_LOAD_3D::copy(&mw_shared, &barriers[s], hint_w, sm, 0, pair_block, k_slab);
-          cute::SM90_TMA_LOAD_3D::copy(&mw_shared, &barriers[s], hint_w, sm + kPairs * kBK, 0, kInter + pair_block, k_slab);
+          cute::SM90_TMA_LOAD_3D::copy(&mw_shared, &barriers[s], hint_w, sm + kPairs * kBK, 0, Inter + pair_block, k_slab);
         } else {
-          int const base_r = expert * kGateUp + pair_block;
+          int const base_r = expert * kGateUpDim + pair_block;
           cute::SM90_TMA_LOAD_3D::copy(&mw, &barriers[s], hint_w, sm, 0, base_r, k_slab);
-          cute::SM90_TMA_LOAD_3D::copy(&mw, &barriers[s], hint_w, sm + kPairs * kBK, 0, base_r + kInter, k_slab);
+          cute::SM90_TMA_LOAD_3D::copy(&mw, &barriers[s], hint_w, sm + kPairs * kBK, 0, base_r + Inter, k_slab);
         }
       } else {
-        int const base_r = expert * kGateUp + pair_block;
+        int const base_r = expert * kGateUpDim + pair_block;
         cute::SM90_TMA_LOAD_3D::copy(&mw, &barriers[s], hint_w, sm, 0, base_r, k_slab);
-        cute::SM90_TMA_LOAD_3D::copy(&mw, &barriers[s], hint_w, sm + kPairs * kBK, 0, base_r + kInter, k_slab);
+        cute::SM90_TMA_LOAD_3D::copy(&mw, &barriers[s], hint_w, sm + kPairs * kBK, 0, base_r + Inter, k_slab);
       }
     }
     // Load 256B activation row 0 into sm_index<256, 8>(0, col) (16 uint4 loads)
@@ -511,7 +511,7 @@ void w1_splitk_silu_tma_kernel(
     {
       int const r = tid >> 1;      // 0..63
       int const slab = tid & 1;    // 0 or 1
-      int const w_row = pair_block + (r < kPairs ? r : (kInter + r - kPairs));
+      int const w_row = pair_block + (r < kPairs ? r : (Inter + r - kPairs));
       int const g = k_off / 32 + slab * 4;
       copy4(sm + kStageA + kStageB + r * 8 + slab * 4,
             expert_sw + sf_index64(w_row, g, kHidden), true);
@@ -628,14 +628,14 @@ void w1_splitk_silu_tma_kernel(
       float raw_scale = fmaxf(absmax / 448.0f, 1.0e-30f);
       uint32_t scale_bits = (__float_as_uint(raw_scale) + 0x007fffffu) & 0x7f800000u;
       inv_scale = 1.0f / __uint_as_float(scale_bits);
-      output_scales[route * 8 + pair_group] = static_cast<uint8_t>(scale_bits >> 23);
+      output_scales[route * (Inter / 32) + pair_group] = static_cast<uint8_t>(scale_bits >> 23);
     }
     inv_scale = __shfl_sync(0xffffffffu, inv_scale, 0);
     float q_val = val * inv_scale;
     float q_odd = __shfl_down_sync(0xffffffffu, q_val, 1);
     if ((lane & 1) == 0) {
       uint16_t pair = quantize_e4m3_pair(q_val, q_odd);
-      *reinterpret_cast<uint16_t*>(output + static_cast<int64_t>(route) * kInter + pair_block + lane) = pair;
+      *reinterpret_cast<uint16_t*>(output + static_cast<int64_t>(route) * Inter + pair_block + lane) = pair;
     }
   }
 #else
@@ -648,36 +648,41 @@ void w1_splitk_silu_tma_kernel(
 //    9 warps (288 threads): 1 warp per route (8 routed + 1 shared), 16 output cols/CTA
 // ============================================================================
 
-template <bool SeparateShared>
-__global__ __launch_bounds__(288, 2)
+template <bool SeparateShared, int Inter = kInter, int Splits = 2,
+          bool IncludeShared = true, bool PrePdlWeightPrefetch = false>
+__global__ __launch_bounds__((IncludeShared ? 9 : 8) * 32, 2)
 void w2_splitk_reduce_b1_tma_kernel(
-    uint8_t const* __restrict__ activation,
-    uint8_t const* __restrict__ logical_scales,
+    uint8_t const* activation,
+    uint8_t const* logical_scales,
     uint8_t const* __restrict__ weight_scales,
     uint8_t const* __restrict__ shared_weight_scales,
-    int32_t const* __restrict__ topk_ids,
-    float const* __restrict__ topk_weights,
-    __nv_bfloat16 const* __restrict__ shared_gate,
+    int32_t const* topk_ids,
+    float const* topk_weights,
+    __nv_bfloat16 const* shared_gate,
     __nv_bfloat16* __restrict__ output,
     const __grid_constant__ CUtensorMap mw,
     const __grid_constant__ CUtensorMap mw_shared) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-  constexpr int kRoutes = 9;
+  static_assert(Inter == 256 || Inter == 512);
+  static_assert(Splits == 2 || Splits == 4);
+  constexpr int kRoutes = IncludeShared ? 9 : 8;
   constexpr int kTileM = 16;
   constexpr int kTileK = 128;
+  constexpr int kSlabsPerSplit = (Inter / kTileK) / Splits;
+  static_assert(kSlabsPerSplit * Splits * kTileK == Inter);
   constexpr uint32_t kTxPerWarp = (kTileM * kTileK * 3) / 4;  // 1536 bytes
+  constexpr int kNumExperts = (IncludeShared && !SeparateShared) ? 257 : 256;
 
   int const work = static_cast<int>(blockIdx.x);
-  int const split = work & 1;
-  int const output_tile = work >> 1;
+  int const split = work % Splits;
+  int const output_tile = work / Splits;
   int const tile_m = output_tile * kTileM;
   int const tid = static_cast<int>(threadIdx.x);
   int const warp = tid >> 5;
   int const lane = tid & 31;
-  bool const shared_route = (warp == kRoutes - 1);
+  bool const shared_route = IncludeShared && (warp == kRoutes - 1);
 
   extern __shared__ __align__(1024) uint8_t smem[];
-  // Layout: sA[9][16*128] = 18432B, sB[9][8*128] = 9216B -> 27648B (< 32KB -> 3 CTAs/SM!)
   uint8_t* sA_base = smem;
   uint8_t* sB_base = smem + kRoutes * kTileM * kTileK;
   __shared__ uint64_t bar;
@@ -687,74 +692,102 @@ void w2_splitk_reduce_b1_tma_kernel(
     mbarrier_init(&bar, 1);
     cutlass::arch::fence_barrier_init();
   }
-  // Zero sB (9 * 8 * 128 = 9216 bytes = 576 uint4s) — private SMEM only, overlaps with W1!
-  for (int v = tid; v < (kRoutes * 8 * kTileK) / 16; v += 288) {
+  for (int v = tid; v < (kRoutes * 8 * kTileK) / 16; v += kRoutes * 32) {
     *reinterpret_cast<uint4*>(sB_base + v * 16) = uint4{0, 0, 0, 0};
   }
   __syncthreads();
 
-  // Wait for upstream PDL producer before reading ANY global memory (topk_ids, activation, scales).
-  cutlass::arch::wait_on_dependent_grids();
+  if constexpr (!PrePdlWeightPrefetch) {
+    // Wait for upstream PDL producer before reading ANY global memory (topk_ids, activation, scales).
+    cutlass::arch::wait_on_dependent_grids();
+  }
 
-  int expert = shared_route ? 256 : topk_ids[warp];
-  constexpr int kNumExperts = SeparateShared ? 256 : 257;
+  int expert = (IncludeShared && shared_route) ? 256 : topk_ids[warp];
   if (expert < 0 || expert >= kNumExperts) expert = 0;
 
   constexpr uint64_t kHintW = uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST);
-  if (tid == 0) {
-    mbarrier_expect_tx(&bar, kRoutes * kTxPerWarp);
-  }
-  __syncthreads();
-  if (lane == 0) {
-    uint8_t* dst = sA_base + warp * (kTileM * kTileK);
-    if constexpr (SeparateShared) {
-      if (shared_route) {
-        cute::SM90_TMA_LOAD_3D::copy(&mw_shared, &bar, kHintW, dst, 0, tile_m, split);
-      } else {
-        cute::SM90_TMA_LOAD_3D::copy(&mw, &bar, kHintW, dst, 0, expert * kHidden + tile_m, split);
-      }
-    } else {
-      cute::SM90_TMA_LOAD_3D::copy(&mw, &bar, kHintW, dst, 0, expert * kHidden + tile_m, split);
-    }
-  }
-
   uint8_t const* expert_sw = (SeparateShared && shared_route)
       ? shared_weight_scales
-      : weight_scales + static_cast<int64_t>(expert) * kHidden * 8;
+      : weight_scales + static_cast<int64_t>(expert) * kHidden * (Inter / 32);
   int const sf_row = (lane >> 2) + (lane & 1) * 8;
-  uint32_t const sfa = *reinterpret_cast<uint32_t const*>(
-      expert_sw + sf_index64(tile_m + sf_row, split * 4, kInter));
 
-  // Load 128B activation row 0 for each warp (8 lanes per warp)
-  if (lane < 8) {
-    int const c = lane * 16;
-    *reinterpret_cast<uint4*>(sB_base + warp * (8 * kTileK) + sm_index<kTileK, 8>(0, c)) =
-        *reinterpret_cast<uint4 const*>(activation + warp * kInter + split * kTileK + c);
+  auto issue_w_slab = [&](int k_slab) {
+    if (tid == 0) {
+      mbarrier_expect_tx(&bar, kRoutes * kTxPerWarp);
+    }
+    __syncthreads();
+    if (lane == 0) {
+      uint8_t* dst = sA_base + warp * (kTileM * kTileK);
+      if constexpr (SeparateShared) {
+        if (shared_route) {
+          cute::SM90_TMA_LOAD_3D::copy(&mw_shared, &bar, kHintW, dst, 0, tile_m, k_slab);
+        } else {
+          cute::SM90_TMA_LOAD_3D::copy(&mw, &bar, kHintW, dst, 0, expert * kHidden + tile_m, k_slab);
+        }
+      } else {
+        cute::SM90_TMA_LOAD_3D::copy(&mw, &bar, kHintW, dst, 0, expert * kHidden + tile_m, k_slab);
+      }
+    }
+  };
+
+  auto load_a_slab = [&](int k_slab) -> uint32_t {
+    if (lane < 8) {
+      int const c = lane * 16;
+      *reinterpret_cast<uint4*>(sB_base + warp * (8 * kTileK) + sm_index<kTileK, 8>(0, c)) =
+          *reinterpret_cast<uint4 const*>(activation + warp * Inter + k_slab * kTileK + c);
+    }
+    return *reinterpret_cast<uint32_t const*>(
+        logical_scales + warp * (Inter / 32) + k_slab * 4);
+  };
+
+  int const k_slab0 = split * kSlabsPerSplit;
+  issue_w_slab(k_slab0);
+  uint32_t sfa = *reinterpret_cast<uint32_t const*>(
+      expert_sw + sf_index64(tile_m + sf_row, k_slab0 * 4, Inter));
+
+  if constexpr (PrePdlWeightPrefetch) {
+    // Wait for W1's activation + logical_scales AFTER issuing cold W2 TMA loads.
+    cutlass::arch::wait_on_dependent_grids();
   }
-  uint32_t const sfb = *reinterpret_cast<uint32_t const*>(
-      logical_scales + warp * 8 + split * 4);
 
-  mbarrier_wait(&bar, 0);
-  __syncthreads();
-
+  uint32_t sfb = load_a_slab(k_slab0);
   uint8_t const* sA = sA_base + warp * (kTileM * kTileK);
   uint8_t const* sB = sB_base + warp * (8 * kTileK);
   float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
 
-  auto step = [&]<uint16_t Bid>(int kk) {
-    uint32_t a0, a1, a2, a3, b0, b1;
-    auto const* pa = reinterpret_cast<cute::uint128_t const*>(
-        sA + sm_index<kTileK, kTileM>(lane & 15, kk + ((lane >> 4) << 4)));
-    cute::SM100_SU6_DU8x16_x4_LDSM_N::copy(*pa, a0, a1, a2, a3);
-    auto const* pb = reinterpret_cast<cute::uint128_t const*>(
-        sB + sm_index<kTileK, 8>(lane & 7, kk + (((lane >> 3) & 1) << 4)));
-    cute::SM75_U32x2_LDSM_N::copy(*pb, b0, b1);
-    mma_e3m2_e4m3<Bid>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+  auto run_slab = [&](uint32_t cur_sfa, uint32_t cur_sfb) {
+    auto step = [&]<uint16_t Bid>(int kk) {
+      uint32_t a0, a1, a2, a3, b0, b1;
+      auto const* pa = reinterpret_cast<cute::uint128_t const*>(
+          sA + sm_index<kTileK, kTileM>(lane & 15, kk + ((lane >> 4) << 4)));
+      cute::SM100_SU6_DU8x16_x4_LDSM_N::copy(*pa, a0, a1, a2, a3);
+      auto const* pb = reinterpret_cast<cute::uint128_t const*>(
+          sB + sm_index<kTileK, 8>(lane & 7, kk + (((lane >> 3) & 1) << 4)));
+      cute::SM75_U32x2_LDSM_N::copy(*pb, b0, b1);
+      mma_e3m2_e4m3<Bid>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, cur_sfa, cur_sfb);
+    };
+    step.template operator()<0>(0);
+    step.template operator()<1>(32);
+    step.template operator()<2>(64);
+    step.template operator()<3>(96);
   };
-  step.template operator()<0>(0);
-  step.template operator()<1>(32);
-  step.template operator()<2>(64);
-  step.template operator()<3>(96);
+
+  mbarrier_wait(&bar, 0);
+  __syncthreads();
+  run_slab(sfa, sfb);
+
+#pragma unroll
+  for (int sl = 1; sl < kSlabsPerSplit; ++sl) {
+    __syncthreads();
+    int const k_slab = split * kSlabsPerSplit + sl;
+    issue_w_slab(k_slab);
+    sfa = *reinterpret_cast<uint32_t const*>(
+        expert_sw + sf_index64(tile_m + sf_row, k_slab * 4, Inter));
+    sfb = load_a_slab(k_slab);
+    mbarrier_wait(&bar, sl & 1);
+    __syncthreads();
+    run_slab(sfa, sfb);
+  }
 
   if ((lane & 3) == 0) {
     int const r0 = lane >> 2;
@@ -766,14 +799,27 @@ void w2_splitk_reduce_b1_tma_kernel(
   cluster.sync();
 
   if (split == 0 && warp == 0 && lane < kTileM) {
-    auto const* peer = cluster.map_shared_rank(partial, 1);
-    float const sh_val = round_bf16(partial[kRoutes - 1][lane] + peer[kRoutes - 1][lane]);
-    float const sh_scale = 1.0f / (1.0f + expf(-__bfloat162float(shared_gate[0])));
-    float res = sh_scale * sh_val;
+    float res = 0.0f;
+    if constexpr (IncludeShared) {
+      float sh_sum = partial[kRoutes - 1][lane];
 #pragma unroll
-    for (int r = 0; r < kRoutes - 1; ++r) {
-      float const rv = round_bf16(partial[r][lane] + peer[r][lane]);
-      res += topk_weights[r] * rv;
+      for (int s = 1; s < Splits; ++s) {
+        auto const* peer = cluster.map_shared_rank(partial, s);
+        sh_sum += peer[kRoutes - 1][lane];
+      }
+      float const sh_val = round_bf16(sh_sum);
+      float const sh_scale = 1.0f / (1.0f + expf(-__bfloat162float(shared_gate[0])));
+      res = sh_scale * sh_val;
+    }
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+      float r_sum = partial[r][lane];
+#pragma unroll
+      for (int s = 1; s < Splits; ++s) {
+        auto const* peer = cluster.map_shared_rank(partial, s);
+        r_sum += peer[r][lane];
+      }
+      res += topk_weights[r] * round_bf16(r_sum);
     }
     output[tile_m + lane] = __float2bfloat16(res);
   }
@@ -1207,6 +1253,799 @@ void grouped_w1_silu_2stage_tma_kernel(
 
   if constexpr (UsePdl) {
     if (tid == 0) cutlass::arch::launch_dependent_grids();
+  }
+#else
+  asm volatile("trap;");
+#endif
+}
+
+// ============================================================================
+// 5. Step 3: Non-Coop Quant + 1-CTA LPT Planner + Compact LPT Dynamic-NB W1
+// ============================================================================
+
+struct CompactTileWorkspace {
+  at::Tensor tile_count;
+  at::Tensor tile_map;
+};
+
+inline std::pair<int32_t*, CompactTileEntry*> get_compact_tile_workspace(
+    int device_index, cudaStream_t stream, int64_t max_tiles) {
+  static std::mutex mu;
+  static std::unordered_map<mxfp_common::StreamKey, CompactTileWorkspace, mxfp_common::StreamKeyHash> pool;
+  mxfp_common::StreamKey key{device_index, reinterpret_cast<uintptr_t>(stream)};
+  std::lock_guard<std::mutex> lock(mu);
+  auto& ws = pool[key];
+  auto opts = at::TensorOptions().device(at::kCUDA, device_index);
+  if (!ws.tile_count.defined()) {
+    ws.tile_count = at::empty({1}, opts.dtype(at::kInt));
+  }
+  int64_t const needed_bytes = max_tiles * static_cast<int64_t>(sizeof(CompactTileEntry));
+  if (!ws.tile_map.defined() || ws.tile_map.numel() < needed_bytes) {
+    int64_t const alloc_bytes = std::max<int64_t>(needed_bytes, 4096 * sizeof(CompactTileEntry));
+    ws.tile_map = at::empty({alloc_bytes}, opts.dtype(at::kByte));
+  }
+  return {
+      ws.tile_count.data_ptr<int32_t>(),
+      reinterpret_cast<CompactTileEntry*>(ws.tile_map.data_ptr<uint8_t>())};
+}
+
+template <bool UsePdl>
+__global__ __launch_bounds__(256, 2)
+void quant_mxfp8_fast_kernel(
+    __nv_bfloat16 const* hidden,
+    uint8_t* __restrict__ quantized,
+    uint8_t* __restrict__ logical_scales,
+    uint8_t* __restrict__ dense_scales) {
+  if constexpr (UsePdl) {
+    cutlass::arch::wait_on_dependent_grids();
+  }
+  int const token = static_cast<int>(blockIdx.x);
+  int const tid = static_cast<int>(threadIdx.x);
+  int const thread_in_group = tid & 3;
+  int const group = tid >> 2;
+  int const value_offset = token * kHidden + group * kMxGroup + thread_in_group * 8;
+
+  uint4 const packed = *reinterpret_cast<uint4 const*>(hidden + value_offset);
+  float values[8];
+  load_bf16x8(packed, values);
+
+  float absmax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) absmax = fmaxf(absmax, fabsf(values[i]));
+  absmax = fmaxf(absmax, __shfl_xor_sync(0xffffffffu, absmax, 1, 4));
+  absmax = fmaxf(absmax, __shfl_xor_sync(0xffffffffu, absmax, 2, 4));
+
+  float inv_scale = 1.0f;
+  if (thread_in_group == 0) {
+    float const raw_scale = fmaxf(absmax / 448.0f, 1.0e-30f);
+    uint32_t scale_bits = (__float_as_uint(raw_scale) + 0x007fffffu) & 0x7f800000u;
+    uint8_t const scale_code = static_cast<uint8_t>(scale_bits >> 23);
+    inv_scale = 1.0f / __uint_as_float(scale_bits);
+    logical_scales[token * 64 + group] = scale_code;
+    if (dense_scales != nullptr) {
+      dense_scales[sf_index64(token, group, kHidden)] = scale_code;
+    }
+  }
+  inv_scale = __shfl_sync(0xffffffffu, inv_scale, 0, 4);
+
+  uint16_t pairs[4];
+#pragma unroll
+  for (int i = 0; i < 8; i += 2) {
+    pairs[i >> 1] = quantize_e4m3_pair(values[i] * inv_scale, values[i + 1] * inv_scale);
+  }
+  uint2 const out_val{
+      static_cast<uint32_t>(pairs[0]) | (static_cast<uint32_t>(pairs[1]) << 16),
+      static_cast<uint32_t>(pairs[2]) | (static_cast<uint32_t>(pairs[3]) << 16)};
+  *reinterpret_cast<uint2*>(quantized + value_offset) = out_val;
+
+  if constexpr (UsePdl) {
+    __syncthreads();
+    if (tid == 0) cutlass::arch::launch_dependent_grids();
+  }
+}
+
+template <bool UsePdl>
+__global__ __launch_bounds__(256, 2)
+void quant_topk_noncoop_kernel(
+    __nv_bfloat16 const* hidden,
+    __nv_bfloat16 const* routed_logits,
+    uint8_t* __restrict__ quantized,
+    uint8_t* __restrict__ logical_scales,
+    uint8_t* __restrict__ dense_scales,
+    float* __restrict__ topk_weights,
+    int32_t* __restrict__ topk_ids,
+    __nv_bfloat16* __restrict__ shared_gate_out,
+    __nv_bfloat16 const* shared_gate_weight,
+    int tokens,
+    int logits_stride,
+    bool renormalize) {
+  if constexpr (UsePdl) {
+    cutlass::arch::wait_on_dependent_grids();
+  }
+  int const token = static_cast<int>(blockIdx.x);
+  if (token >= tokens) return;
+  int const tid = static_cast<int>(threadIdx.x);
+  int const warp = tid >> 5;
+  int const lane = tid & 31;
+  int const thread_in_group = tid & 3;
+  int const group = tid >> 2;
+  int const value_offset = token * kHidden + group * kMxGroup + thread_in_group * 8;
+
+  __shared__ float warp_sg[8];
+
+  uint4 const packed = *reinterpret_cast<uint4 const*>(hidden + value_offset);
+  float values[8];
+  load_bf16x8(packed, values);
+
+  if (shared_gate_weight != nullptr && shared_gate_out != nullptr) {
+    uint4 const g_packed = *reinterpret_cast<uint4 const*>(shared_gate_weight + tid * 8);
+    float g_vals[8];
+    load_bf16x8(g_packed, g_vals);
+    float sg_part = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) sg_part = fmaf(values[i], g_vals[i], sg_part);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      sg_part += __shfl_xor_sync(0xffffffffu, sg_part, mask);
+    }
+    if (lane == 0) warp_sg[warp] = sg_part;
+    __syncthreads();
+  }
+
+  float absmax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) absmax = fmaxf(absmax, fabsf(values[i]));
+  absmax = fmaxf(absmax, __shfl_xor_sync(0xffffffffu, absmax, 1, 4));
+  absmax = fmaxf(absmax, __shfl_xor_sync(0xffffffffu, absmax, 2, 4));
+
+  float inv_scale = 1.0f;
+  if (thread_in_group == 0) {
+    float const raw_scale = fmaxf(absmax / 448.0f, 1.0e-30f);
+    uint32_t scale_bits = (__float_as_uint(raw_scale) + 0x007fffffu) & 0x7f800000u;
+    uint8_t const scale_code = static_cast<uint8_t>(scale_bits >> 23);
+    inv_scale = 1.0f / __uint_as_float(scale_bits);
+    logical_scales[token * 64 + group] = scale_code;
+    if (dense_scales != nullptr) {
+      dense_scales[sf_index64(token, group, kHidden)] = scale_code;
+    }
+  }
+  inv_scale = __shfl_sync(0xffffffffu, inv_scale, 0, 4);
+
+  uint16_t pairs[4];
+#pragma unroll
+  for (int i = 0; i < 8; i += 2) {
+    pairs[i >> 1] = quantize_e4m3_pair(values[i] * inv_scale, values[i + 1] * inv_scale);
+  }
+  uint2 const out_val{
+      static_cast<uint32_t>(pairs[0]) | (static_cast<uint32_t>(pairs[1]) << 16),
+      static_cast<uint32_t>(pairs[2]) | (static_cast<uint32_t>(pairs[3]) << 16)};
+  *reinterpret_cast<uint2*>(quantized + value_offset) = out_val;
+
+  if (warp == 0) {
+    if (shared_gate_weight != nullptr && shared_gate_out != nullptr && lane == 0) {
+      float total_sg = 0.0f;
+#pragma unroll
+      for (int w = 0; w < 8; ++w) total_sg += warp_sg[w];
+      shared_gate_out[token] = __float2bfloat16(total_sg);
+    } else if (shared_gate_out != nullptr && logits_stride >= 257 && lane == 0) {
+      shared_gate_out[token] = routed_logits[token * logits_stride + kRoutedExperts];
+    }
+    float probs[8];
+    int eids[8];
+#pragma unroll
+    for (int load = 0; load < 4; ++load) {
+      int const column = lane * 2 + load * 64;
+      probs[load * 2] = __bfloat162float(routed_logits[token * logits_stride + column]);
+      probs[load * 2 + 1] = __bfloat162float(routed_logits[token * logits_stride + column + 1]);
+      eids[load * 2] = column;
+      eids[load * 2 + 1] = column + 1;
+    }
+    float row_max = probs[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) row_max = fmaxf(row_max, probs[i]);
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      row_max = fmaxf(row_max, __shfl_xor_sync(0xffffffffu, row_max, mask));
+    }
+    float row_sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      probs[i] = expf(probs[i] - row_max);
+      row_sum += probs[i];
+    }
+#pragma unroll
+    for (int mask = 16; mask > 0; mask >>= 1) {
+      row_sum += __shfl_xor_sync(0xffffffffu, row_sum, mask);
+    }
+    float const inv_sum = 1.0f / row_sum;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      probs[i] *= inv_sum;
+      if (isnan(probs[i]) || isinf(probs[i])) probs[i] = 0.0f;
+    }
+    float selected_sum = 0.0f;
+#pragma unroll
+    for (int choice = 0; choice < kTopK; ++choice) {
+      float cand = probs[0];
+      int cand_e = eids[0];
+#pragma unroll
+      for (int i = 1; i < 8; ++i) {
+        if (probs[i] > cand) {
+          cand = probs[i];
+          cand_e = eids[i];
+        }
+      }
+#pragma unroll
+      for (int mask = 16; mask > 0; mask >>= 1) {
+        float const oc = __shfl_xor_sync(0xffffffffu, cand, mask);
+        int const oe = __shfl_xor_sync(0xffffffffu, cand_e, mask);
+        if (oc > cand || (oc == cand && oe < cand_e)) {
+          cand = oc;
+          cand_e = oe;
+        }
+      }
+      if (lane == 0) {
+        topk_weights[token * kTopK + choice] = cand;
+        topk_ids[token * kTopK + choice] = cand_e;
+        selected_sum += cand;
+      }
+      if (choice + 1 < kTopK) {
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+          if (eids[i] == cand_e) probs[i] = -10000.0f;
+        }
+      }
+    }
+    if (lane == 0 && renormalize) {
+      float const inv_sel = selected_sum > 0.0f ? 1.0f / selected_sum : 0.0f;
+#pragma unroll
+      for (int choice = 0; choice < kTopK; ++choice) {
+        topk_weights[token * kTopK + choice] *= inv_sel;
+      }
+    }
+  }
+
+  if constexpr (UsePdl) {
+    __syncthreads();
+    if (tid == 0) cutlass::arch::launch_dependent_grids();
+  }
+}
+
+template <int TileRow, bool IncludeShared = false>
+__device__ __forceinline__ void emit_lpt_tiles_3bucket(
+    int32_t tid,
+    int32_t cnt,
+    int32_t row_start,
+    int32_t sh_row_start,
+    int32_t sh_cnt,
+    int32_t* __restrict__ tile_count_out,
+    CompactTileEntry* __restrict__ tile_map,
+    int32_t (&wp0)[8],
+    int32_t (&wp1)[8],
+    int32_t (&wp2)[8]) {
+  int const warp = tid >> 5;
+  int const lane = tid & 31;
+  int32_t const full = cnt / TileRow;
+  int32_t const rem = cnt - full * TileRow;
+  int32_t const med = (rem > 8) ? 1 : 0;
+  int32_t const cold = (rem > 0 && rem <= 8) ? 1 : 0;
+
+  int32_t p0 = full;
+  int32_t p1 = med;
+  int32_t p2 = cold;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    int32_t a0 = __shfl_up_sync(0xffffffffu, p0, off);
+    int32_t a1 = __shfl_up_sync(0xffffffffu, p1, off);
+    int32_t a2 = __shfl_up_sync(0xffffffffu, p2, off);
+    if (lane >= off) {
+      p0 += a0;
+      p1 += a1;
+      p2 += a2;
+    }
+  }
+  if (lane == 31) {
+    wp0[warp] = p0;
+    wp1[warp] = p1;
+    wp2[warp] = p2;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    int32_t v0 = lane < 8 ? wp0[lane] : 0;
+    int32_t v1 = lane < 8 ? wp1[lane] : 0;
+    int32_t v2 = lane < 8 ? wp2[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      int32_t a0 = __shfl_up_sync(0xffffffffu, v0, off);
+      int32_t a1 = __shfl_up_sync(0xffffffffu, v1, off);
+      int32_t a2 = __shfl_up_sync(0xffffffffu, v2, off);
+      if (lane >= off) {
+        v0 += a0;
+        v1 += a1;
+        v2 += a2;
+      }
+    }
+    if (lane < 8) {
+      wp0[lane] = v0;
+      wp1[lane] = v1;
+      wp2[lane] = v2;
+    }
+  }
+  __syncthreads();
+
+  int32_t const sh_full = IncludeShared ? (sh_cnt / TileRow) : 0;
+  int32_t const sh_rem = IncludeShared ? (sh_cnt - sh_full * TileRow) : 0;
+  int32_t const sh_med = (sh_rem > 8) ? 1 : 0;
+  int32_t const sh_cold = (sh_rem > 0 && sh_rem <= 8) ? 1 : 0;
+
+  int32_t const prior0 = warp == 0 ? 0 : wp0[warp - 1];
+  int32_t const prior1 = warp == 0 ? 0 : wp1[warp - 1];
+  int32_t const prior2 = warp == 0 ? 0 : wp2[warp - 1];
+  int32_t const total0 = wp0[7];
+  int32_t const total1 = wp1[7];
+  int32_t const total2 = wp2[7];
+  int32_t const b1_base = sh_full + total0;
+  int32_t const b2_base = b1_base + sh_med + total1;
+  int32_t const off0 = sh_full + prior0 + p0 - full;
+  int32_t const off1 = b1_base + sh_med + prior1 + p1 - med;
+  int32_t const off2 = b2_base + sh_cold + prior2 + p2 - cold;
+
+  if constexpr (IncludeShared) {
+    if (tid == 0) {
+      for (int32_t t = 0; t < sh_full; ++t) {
+        tile_map[t] = CompactTileEntry{kRoutedExperts, sh_row_start, sh_cnt, t * TileRow};
+      }
+      if (sh_med) {
+        tile_map[b1_base] = CompactTileEntry{kRoutedExperts, sh_row_start, sh_cnt, sh_full * TileRow};
+      }
+      if (sh_cold) {
+        tile_map[b2_base] = CompactTileEntry{kRoutedExperts, sh_row_start, sh_cnt, sh_full * TileRow};
+      }
+    }
+  }
+  for (int32_t t = 0; t < full; ++t) {
+    tile_map[off0 + t] = CompactTileEntry{tid, row_start, cnt, t * TileRow};
+  }
+  if (med) {
+    tile_map[off1] = CompactTileEntry{tid, row_start, cnt, full * TileRow};
+  }
+  if (cold) {
+    tile_map[off2] = CompactTileEntry{tid, row_start, cnt, full * TileRow};
+  }
+  if (tid == 0) {
+    *tile_count_out = b2_base + sh_cold + total2;
+  }
+}
+
+template <int TileRow, bool EmitTiles, bool WaitPdlBeforeHistogram,
+          bool EmitSourceTokens, bool UsePdl, bool IncludeShared = false>
+__global__ __launch_bounds__(256, 1)
+void plan_lpt_routes_kernel(
+    int32_t const* topk_ids,
+    int tokens,
+    int64_t* expert_offsets,
+    int64_t* scale_offsets,
+    int32_t* inverse_permutation,
+    int32_t* source_tokens,
+    int32_t* tile_count_out,
+    CompactTileEntry* tile_map) {
+  int const tid = static_cast<int>(threadIdx.x);
+  int const warp = tid >> 5;
+  int const lane = tid & 31;
+  int const routes = tokens * kTopK;
+  if (routes > 1024) return;
+
+  __shared__ int32_t hist[kRoutedExperts];
+  __shared__ int32_t in_exp_idx[1024];
+  __shared__ int32_t row_off_smem[kRoutedExperts];
+  __shared__ int64_t warp_rp[8];
+  __shared__ int64_t warp_sp[8];
+  __shared__ int32_t wp0[8];
+  __shared__ int32_t wp1[8];
+  __shared__ int32_t wp2[8];
+
+  hist[tid] = 0;
+  __syncthreads();
+
+  if constexpr (UsePdl && WaitPdlBeforeHistogram) {
+    cutlass::arch::wait_on_dependent_grids();
+  }
+
+  for (int r = tid; r < routes; r += 256) {
+    int32_t const e = topk_ids[r];
+    in_exp_idx[r] = (e >= 0 && e < kRoutedExperts) ? atomicAdd(&hist[e], 1) : 0;
+  }
+  __syncthreads();
+
+  int32_t const cnt = hist[tid];
+  int64_t const rows = static_cast<int64_t>(cnt);
+  int64_t const padded = (rows + 127) & ~int64_t(127);
+  int64_t r_pre = rows;
+  int64_t s_pre = padded;
+#pragma unroll
+  for (int off = 1; off < 32; off <<= 1) {
+    int64_t const ra = __shfl_up_sync(0xffffffffu, r_pre, off);
+    int64_t const sa = __shfl_up_sync(0xffffffffu, s_pre, off);
+    if (lane >= off) {
+      r_pre += ra;
+      s_pre += sa;
+    }
+  }
+  if (lane == 31) {
+    warp_rp[warp] = r_pre;
+    warp_sp[warp] = s_pre;
+  }
+  __syncthreads();
+
+  if (warp == 0) {
+    int64_t wr = lane < 8 ? warp_rp[lane] : 0;
+    int64_t ws = lane < 8 ? warp_sp[lane] : 0;
+#pragma unroll
+    for (int off = 1; off < 8; off <<= 1) {
+      int64_t const ra = __shfl_up_sync(0xffffffffu, wr, off);
+      int64_t const sa = __shfl_up_sync(0xffffffffu, ws, off);
+      if (lane >= off) {
+        wr += ra;
+        ws += sa;
+      }
+    }
+    if (lane < 8) {
+      warp_rp[lane] = wr;
+      warp_sp[lane] = ws;
+    }
+  }
+  __syncthreads();
+
+  int64_t const prior_r = warp == 0 ? 0 : warp_rp[warp - 1];
+  int64_t const prior_s = warp == 0 ? 0 : warp_sp[warp - 1];
+  int64_t const row_off = prior_r + r_pre - rows;
+  int64_t const scale_off = prior_s + s_pre - padded;
+  expert_offsets[tid] = row_off;
+  scale_offsets[tid] = scale_off;
+  row_off_smem[tid] = static_cast<int32_t>(row_off);
+  if (tid == kRoutedExperts - 1) {
+    int64_t const total_routed_r = prior_r + r_pre;
+    int64_t const total_routed_s = prior_s + s_pre;
+    expert_offsets[kRoutedExperts] = total_routed_r;
+    scale_offsets[kRoutedExperts] = total_routed_s;
+    if constexpr (IncludeShared) {
+      int64_t const sh_padded = (static_cast<int64_t>(tokens) + 127) & ~int64_t(127);
+      expert_offsets[kRoutedExperts + 1] = total_routed_r + tokens;
+      scale_offsets[kRoutedExperts + 1] = total_routed_s + sh_padded;
+    }
+  }
+  __syncthreads();
+
+  for (int r = tid; r < routes; r += 256) {
+    int32_t const e = topk_ids[r];
+    if (e >= 0 && e < kRoutedExperts) {
+      int32_t const dst = row_off_smem[e] + in_exp_idx[r];
+      inverse_permutation[r] = dst;
+      if constexpr (EmitSourceTokens) {
+        source_tokens[dst] = r >> 3;
+      }
+    } else {
+      inverse_permutation[r] = 0;
+    }
+  }
+  if constexpr (EmitSourceTokens && IncludeShared) {
+    for (int t = tid; t < tokens; t += 256) {
+      source_tokens[routes + t] = t;
+    }
+  }
+
+  if constexpr (EmitTiles) {
+    emit_lpt_tiles_3bucket<TileRow, IncludeShared>(
+        tid, cnt, row_off_smem[tid], routes, tokens,
+        tile_count_out, tile_map, wp0, wp1, wp2);
+  }
+
+  __syncthreads();
+  if constexpr (UsePdl) {
+    if constexpr (!WaitPdlBeforeHistogram) {
+      cutlass::arch::wait_on_dependent_grids();
+    }
+    if (tid == 0) cutlass::arch::launch_dependent_grids();
+  }
+}
+
+template <int TileRow, bool UsePdl>
+__global__ __launch_bounds__(256, 1)
+void prepare_lpt_tiles_kernel(
+    int64_t const* expert_offsets,
+    int32_t* tile_count_out,
+    CompactTileEntry* tile_map) {
+  if constexpr (UsePdl) {
+    cutlass::arch::wait_on_dependent_grids();
+  }
+  int const tid = static_cast<int>(threadIdx.x);
+  __shared__ int32_t wp0[8];
+  __shared__ int32_t wp1[8];
+  __shared__ int32_t wp2[8];
+
+  int64_t const rs = expert_offsets[tid];
+  int64_t const re = expert_offsets[tid + 1];
+  emit_lpt_tiles_3bucket<TileRow, false>(
+      tid, static_cast<int32_t>(re - rs), static_cast<int32_t>(rs), 0, 0,
+      tile_count_out, tile_map, wp0, wp1, wp2);
+  __syncthreads();
+  if constexpr (UsePdl) {
+    if (tid == 0) cutlass::arch::launch_dependent_grids();
+  }
+}
+
+template <int Inter, int MaxBN, bool UsePdl, bool Indirect, bool UseLogicalScales>
+__global__ __launch_bounds__(128, 2)
+void grouped_w1_silu_compact_tma_kernel(
+    uint8_t const* activation,
+    uint8_t const* activation_scales,
+    uint8_t const* __restrict__ weight_scales,
+    int64_t const* scale_offsets,
+    int32_t const* source_tokens,
+    int32_t const* tile_count_ptr,
+    CompactTileEntry const* tile_map,
+    uint8_t* __restrict__ output,
+    uint8_t* __restrict__ output_scales,
+    const __grid_constant__ CUtensorMap mw) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL)
+  static_assert(Inter == 256 || Inter == 512);
+  static_assert(MaxBN == 16);
+  constexpr int kGateUpDim = 2 * Inter;
+  constexpr int kPairBlocks = Inter / 32;  // 8 or 16
+  constexpr int kBM = 64;
+  constexpr int kPairs = 32;
+  constexpr int kBK = 256;
+  constexpr int kStages = 2;
+  constexpr int kIters = kHidden / kBK;  // 8
+  constexpr int kStageA = kBM * kBK;           // 16384
+  constexpr int kStageB = MaxBN * kBK;         // 4096
+  constexpr int kStageSF = (kBM + MaxBN) * 8;  // 640
+  constexpr int kStageBytes = ((kStageA + kStageB + kStageSF) + 1023) / 1024 * 1024;  // 21504
+  constexpr uint32_t kTxPerHalf = (kPairs * kBK * 3) / 4;  // 6144 B
+
+  int const tid = static_cast<int>(threadIdx.x);
+  int const warp = tid >> 5;
+  int const lane = tid & 31;
+  int const row_in_atom = lane >> 2;
+  int const wm = warp * 16;
+
+  extern __shared__ __align__(1024) uint8_t storage[];
+  float (*epi_smem)[kBM] = reinterpret_cast<float (*)[kBM]>(storage + kStages * kStageBytes);
+  __shared__ uint64_t barriers[kStages];
+  __shared__ int32_t src_rows[MaxBN];
+  if (tid == 0) {
+#pragma unroll
+    for (int s = 0; s < kStages; ++s) mbarrier_init(&barriers[s], 1);
+    cutlass::arch::fence_barrier_init();
+  }
+  __syncthreads();
+
+  if constexpr (UsePdl) {
+    cutlass::arch::wait_on_dependent_grids();
+  }
+
+  int const n_tiles = tile_count_ptr[0];
+  int const total_work = n_tiles * kPairBlocks;
+  int const cta_id = static_cast<int>(blockIdx.x);
+  int const grid_x = static_cast<int>(gridDim.x);
+  if (cta_id >= total_work) {
+    if constexpr (UsePdl) {
+      if (tid == 0) cutlass::arch::launch_dependent_grids();
+    }
+    return;
+  }
+
+  int global_stage = 0;
+  uint32_t bar_phase = 0;
+  int const sf_a_r = wm + row_in_atom + (lane & 1) * 8;
+  int const sf_b_r = row_in_atom;
+  int const local_wm = (warp & 1) * 16;
+  int const half_off = (warp >> 1) * (kPairs * kBK);
+
+  for (int work = cta_id; work < total_work; work += grid_x) {
+    int const row_tile_idx = work / kPairBlocks;
+    int const pair_group = work - row_tile_idx * kPairBlocks;
+    int const pair_block = pair_group * kPairs;
+
+    CompactTileEntry const tile = tile_map[row_tile_idx];
+    int const expert = tile.expert;
+    int64_t const row_start = tile.row_start;
+    int const rows = tile.rows;
+    int const row_base = tile.row_base;
+    int const tile_rows = min(MaxBN, rows - row_base);
+    bool const is_nb2 = (tile_rows > 8);
+
+    uint8_t const* expert_sw = weight_scales + static_cast<int64_t>(expert) * kGateUpDim * 64;
+    int64_t const expert_scale_base = scale_offsets[expert];
+    uint64_t const hint_w = (rows <= MaxBN)
+        ? uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST)
+        : uint64_t(cute::TMA::CacheHintSm90::EVICT_NORMAL);
+
+    if (tid < MaxBN) {
+      if (tid < tile_rows) {
+        int const rr = row_base + tid;
+        src_rows[tid] = Indirect ? source_tokens[row_start + rr] : static_cast<int32_t>(row_start + rr);
+      } else {
+        src_rows[tid] = 0;
+      }
+    }
+    __syncthreads();
+
+    auto prefetch = [&](int s, int k_off) {
+      uint8_t* sm = storage + s * kStageBytes;
+      if (tid == 0) {
+        mbarrier_expect_tx(&barriers[s], 2 * kTxPerHalf);
+        int const k_slab = k_off / 128;
+        int const base_r = expert * kGateUpDim + pair_block;
+        cute::SM90_TMA_LOAD_3D::copy(&mw, &barriers[s], hint_w, sm, 0, base_r, k_slab);
+        cute::SM90_TMA_LOAD_3D::copy(&mw, &barriers[s], hint_w, sm + kPairs * kBK, 0, base_r + Inter, k_slab);
+      }
+      {
+        int const lr0 = tid >> 4;
+        int const c = (tid & 15) * 16;
+        copy16(sm + kStageA + sm_index<kBK, MaxBN>(lr0, c),
+               activation + static_cast<int64_t>(src_rows[lr0]) * kHidden + k_off + c,
+               lr0 < tile_rows);
+        if (is_nb2) {
+          int const lr1 = lr0 + 8;
+          copy16(sm + kStageA + sm_index<kBK, MaxBN>(lr1, c),
+                 activation + static_cast<int64_t>(src_rows[lr1]) * kHidden + k_off + c,
+                 lr1 < tile_rows);
+        }
+      }
+      {
+        int const r = tid >> 1;
+        int const slab = tid & 1;
+        int const w_row = pair_block + (r < kPairs ? r : (Inter + r - kPairs));
+        int const g = (k_off >> 5) + slab * 4;
+        copy4(sm + kStageA + kStageB + r * 8 + slab * 4,
+              expert_sw + sf_index64(w_row, g, kHidden), true);
+      }
+      int const n_sf_copies = is_nb2 ? 32 : 16;
+      if (tid < n_sf_copies) {
+        int const lr = tid >> 1;
+        int const slab = tid & 1;
+        bool const valid = lr < tile_rows;
+        int const g = (k_off >> 5) + slab * 4;
+        uint8_t const* src_sf = activation_scales;
+        if (valid) {
+          if constexpr (Indirect && UseLogicalScales) {
+            src_sf = activation_scales + static_cast<int64_t>(src_rows[lr]) * 64 + g;
+          } else {
+            int64_t const sr = Indirect ? static_cast<int64_t>(src_rows[lr])
+                                        : (expert_scale_base + row_base + lr);
+            src_sf = activation_scales + sf_index64(sr, g, kHidden);
+          }
+        }
+        copy4(sm + kStageA + kStageB + kBM * 8 + lr * 8 + slab * 4, src_sf, valid);
+      }
+      asm volatile("cp.async.commit_group;");
+    };
+
+    prefetch(global_stage, 0);
+
+    float acc0_0 = 0.0f, acc0_1 = 0.0f, acc0_2 = 0.0f, acc0_3 = 0.0f;
+    float acc1_0 = 0.0f, acc1_1 = 0.0f, acc1_2 = 0.0f, acc1_3 = 0.0f;
+
+#pragma unroll 1
+    for (int it = 0; it < kIters; ++it) {
+      int const cur = global_stage;
+      uint32_t const phase = bar_phase;
+      if (it + 1 < kIters) {
+        prefetch(cur ^ 1, (it + 1) * kBK);
+        asm volatile("cp.async.wait_group 1;");
+      } else {
+        asm volatile("cp.async.wait_group 0;");
+      }
+      mbarrier_wait(&barriers[cur], phase);
+      __syncthreads();
+
+      uint8_t const* sm = storage + cur * kStageBytes;
+      uint8_t const* sm_half = sm + half_off;
+      uint32_t const sfa0 = *reinterpret_cast<uint32_t const*>(sm + kStageA + kStageB + sf_a_r * 8);
+      uint32_t const sfa1 = *reinterpret_cast<uint32_t const*>(sm + kStageA + kStageB + sf_a_r * 8 + 4);
+      uint32_t const sfb0_0 = *reinterpret_cast<uint32_t const*>(sm + kStageA + kStageB + kBM * 8 + sf_b_r * 8);
+      uint32_t const sfb1_0 = *reinterpret_cast<uint32_t const*>(sm + kStageA + kStageB + kBM * 8 + sf_b_r * 8 + 4);
+      uint32_t sfb0_1 = 0, sfb1_1 = 0;
+      if (is_nb2) {
+        sfb0_1 = *reinterpret_cast<uint32_t const*>(sm + kStageA + kStageB + kBM * 8 + (sf_b_r + 8) * 8);
+        sfb1_1 = *reinterpret_cast<uint32_t const*>(sm + kStageA + kStageB + kBM * 8 + (sf_b_r + 8) * 8 + 4);
+      }
+
+      auto step = [&]<uint16_t Bid>(int kk, uint32_t sfa, uint32_t sfb0, uint32_t sfb1) {
+        uint32_t a0, a1, a2, a3, b0, b1;
+        auto const* pa = reinterpret_cast<cute::uint128_t const*>(
+            sm_half + sm_index<kBK, kPairs>(local_wm + (lane & 15), kk + ((lane >> 4) << 4)));
+        cute::SM100_SU6_DU8x16_x4_LDSM_N::copy(*pa, a0, a1, a2, a3);
+        auto const* pb0 = reinterpret_cast<cute::uint128_t const*>(
+            sm + kStageA + sm_index<kBK, MaxBN>(lane & 7, kk + (((lane >> 3) & 1) << 4)));
+        cute::SM75_U32x2_LDSM_N::copy(*pb0, b0, b1);
+        mma_e3m2_e4m3<Bid>(acc0_0, acc0_1, acc0_2, acc0_3, a0, a1, a2, a3, b0, b1, sfa, sfb0);
+        if (is_nb2) {
+          auto const* pb1 = reinterpret_cast<cute::uint128_t const*>(
+              sm + kStageA + sm_index<kBK, MaxBN>(8 + (lane & 7), kk + (((lane >> 3) & 1) << 4)));
+          cute::SM75_U32x2_LDSM_N::copy(*pb1, b0, b1);
+          mma_e3m2_e4m3<Bid>(acc1_0, acc1_1, acc1_2, acc1_3, a0, a1, a2, a3, b0, b1, sfa, sfb1);
+        }
+      };
+
+      step.template operator()<0>(0, sfa0, sfb0_0, sfb0_1);
+      step.template operator()<1>(32, sfa0, sfb0_0, sfb0_1);
+      step.template operator()<2>(64, sfa0, sfb0_0, sfb0_1);
+      step.template operator()<3>(96, sfa0, sfb0_0, sfb0_1);
+      step.template operator()<0>(128, sfa1, sfb1_0, sfb1_1);
+      step.template operator()<1>(160, sfa1, sfb1_0, sfb1_1);
+      step.template operator()<2>(192, sfa1, sfb1_0, sfb1_1);
+      step.template operator()<3>(224, sfa1, sfb1_0, sfb1_1);
+
+      if (++global_stage == kStages) {
+        global_stage = 0;
+        bar_phase ^= 1;
+      }
+      __syncthreads();
+    }
+
+    {
+      int const m0 = wm + row_in_atom;
+      int const m1 = m0 + 8;
+      int const n0 = (lane & 3) * 2;
+      epi_smem[n0][m0] = acc0_0;
+      epi_smem[n0 + 1][m0] = acc0_1;
+      epi_smem[n0][m1] = acc0_2;
+      epi_smem[n0 + 1][m1] = acc0_3;
+      if (is_nb2) {
+        epi_smem[8 + n0][m0] = acc1_0;
+        epi_smem[8 + n0 + 1][m0] = acc1_1;
+        epi_smem[8 + n0][m1] = acc1_2;
+        epi_smem[8 + n0 + 1][m1] = acc1_3;
+      }
+    }
+    __syncthreads();
+
+    bool const is_last_tile = (work + grid_x >= total_work);
+    if constexpr (UsePdl) {
+      if (is_last_tile && tid == 0) {
+        cutlass::arch::launch_dependent_grids();
+      }
+    }
+
+    int const passes = is_nb2 ? 4 : 2;
+    for (int pass = 0; pass < passes; ++pass) {
+      int const lr = warp + pass * 4;
+      int const out_r = row_base + lr;
+      if (out_r < rows) {
+        float g = round_bf16(epi_smem[lr][lane]);
+        float u = round_bf16(epi_smem[lr][kPairs + lane]);
+        g = round_bf16(g / (1.0f + expf(-g)));
+        float val = round_bf16(g * u);
+
+        float absmax = fabsf(val);
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+          absmax = fmaxf(absmax, __shfl_xor_sync(0xffffffffu, absmax, off));
+        }
+        float inv_scale = 1.0f;
+        if (lane == 0) {
+          float const raw_scale = fmaxf(absmax / 448.0f, 1.0e-30f);
+          uint32_t const scale_bits = (__float_as_uint(raw_scale) + 0x007fffffu) & 0x7f800000u;
+          inv_scale = 1.0f / __uint_as_float(scale_bits);
+          output_scales[sf_index64(expert_scale_base + out_r, pair_group, Inter)] =
+              static_cast<uint8_t>(scale_bits >> 23);
+        }
+        inv_scale = __shfl_sync(0xffffffffu, inv_scale, 0);
+        float const q_val = val * inv_scale;
+        float const q_odd = __shfl_down_sync(0xffffffffu, q_val, 1);
+        if ((lane & 1) == 0) {
+          uint16_t const pair = quantize_e4m3_pair(q_val, q_odd);
+          *reinterpret_cast<uint16_t*>(
+              output + (row_start + out_r) * Inter + pair_block + lane) = pair;
+        }
+      }
+    }
+    if (!is_last_tile) {
+      __syncthreads();
+    }
   }
 #else
   asm volatile("trap;");

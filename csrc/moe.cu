@@ -4300,11 +4300,19 @@ void qwen35_grouped_w1_silu_mxfp8_out_cuda(
   auto stream = c10::cuda::getCurrentCUDAStream(activation.get_device());
   if (!qwen35_fast_disabled() &&
       (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0) {
-    mxfp6_w6a8_qwen35_fast::launch_grouped_w1_silu_mxfp8_fast(
-        output, output_scales, activation, activation_scales,
-        weight, weight_scales, expert_offsets, scale_offsets,
-        source_tokens_ptr, nullptr, 0, use_pdl,
-        activation.get_device(), stream.stream());
+    if (weight.size(0) == 256 && rows >= 768 && rows <= 1024) {
+      mxfp6_w6a8_qwen35_fast::launch_grouped_w1_silu_compact_from_offsets_fast(
+          output, output_scales, activation, activation_scales,
+          weight, weight_scales, expert_offsets, scale_offsets,
+          source_tokens_ptr, static_cast<int>(rows), use_pdl,
+          activation.get_device(), stream.stream());
+    } else {
+      mxfp6_w6a8_qwen35_fast::launch_grouped_w1_silu_mxfp8_fast(
+          output, output_scales, activation, activation_scales,
+          weight, weight_scales, expert_offsets, scale_offsets,
+          source_tokens_ptr, nullptr, 0, use_pdl,
+          activation.get_device(), stream.stream());
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
@@ -10548,6 +10556,20 @@ void qwen35_topk_quant_route_out_cuda(
 
   cudaDeviceProp const& properties =
       *at::cuda::getDeviceProperties(hidden.get_device());
+  if constexpr (!Compact) {
+    if (!qwen35_fast_disabled() && !fused_grouped &&
+        source_tokens_ptr != nullptr && tokens <= 128 &&
+        properties.major == 12 && properties.minor == 0) {
+      auto stream = c10::cuda::getCurrentCUDAStream(hidden.get_device());
+      mxfp6_w6a8_qwen35_fast::launch_quant_topk_route_noncoop_fast(
+          quantized, logical_scales, dense_scales, topk_weights, topk_ids,
+          expert_offsets, scale_offsets, inverse_permutation,
+          *source_tokens_arg, hidden, routed_logits, renormalize,
+          hidden.get_device(), stream.stream());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+  }
   TORCH_CHECK(
       properties.major == 12 &&
           properties.minor == 0 &&
@@ -10752,6 +10774,479 @@ int64_t w6a8_moe_select_config(
       static_cast<int>(n), static_cast<int>(k), effective_sms));
 }
 
+struct FusedMoeWorkspace {
+  at::Tensor quantized;             // [128, 2048] uint8
+  at::Tensor logical_scales;        // [128, 64] uint8
+  at::Tensor combined_logits;       // [128, 257] bf16
+  at::Tensor topk_weights;          // [128, 8] float32
+  at::Tensor topk_ids;              // [128, 8] int32
+  at::Tensor shared_gate;           // [128] bf16
+  at::Tensor expert_offsets;        // [258] int64
+  at::Tensor scale_offsets;         // [258] int64
+  at::Tensor source_tokens;         // [1152] int32
+  at::Tensor inverse_permutation;   // [1024] int32
+  at::Tensor tile_count;            // [1] int32
+  at::Tensor tile_map;              // [512 * 16] uint8
+  at::Tensor activated;             // [1152, 512] uint8
+  at::Tensor activated_scales;      // [34048 * 16] uint8
+  at::Tensor routed_output;         // [1152, 2048] bf16
+};
+
+static FusedMoeWorkspace& get_fused_moe_workspace(int device_index, cudaStream_t stream) {
+  static std::mutex mu;
+  static std::unordered_map<RouteWorkspaceKey, FusedMoeWorkspace, RouteWorkspaceKeyHash> pool;
+  RouteWorkspaceKey key{device_index, reinterpret_cast<uintptr_t>(stream)};
+  std::lock_guard<std::mutex> lock(mu);
+  auto& ws = pool[key];
+  if (!ws.quantized.defined()) {
+    auto opts = at::TensorOptions().device(at::kCUDA, device_index);
+    ws.quantized = at::empty({128, 2048}, opts.dtype(at::kByte));
+    ws.logical_scales = at::empty({128, 64}, opts.dtype(at::kByte));
+    ws.combined_logits = at::empty({128, 257}, opts.dtype(at::kBFloat16));
+    ws.topk_weights = at::empty({128, 8}, opts.dtype(at::kFloat));
+    ws.topk_ids = at::empty({128, 8}, opts.dtype(at::kInt));
+    ws.shared_gate = at::empty({128}, opts.dtype(at::kBFloat16));
+    ws.expert_offsets = at::empty({258}, opts.dtype(at::kLong));
+    ws.scale_offsets = at::empty({258}, opts.dtype(at::kLong));
+    ws.source_tokens = at::empty({1152}, opts.dtype(at::kInt));
+    ws.inverse_permutation = at::empty({1024}, opts.dtype(at::kInt));
+    ws.tile_count = at::empty({1}, opts.dtype(at::kInt));
+    ws.tile_map = at::empty({512 * static_cast<int64_t>(sizeof(mxfp6_w6a8_qwen35_fast::CompactTileEntry))}, opts.dtype(at::kByte));
+    ws.activated = at::empty({1152, 512}, opts.dtype(at::kByte));
+    ws.activated_scales = at::empty({34048 * 16}, opts.dtype(at::kByte));
+    ws.routed_output = at::empty({1152, 2048}, opts.dtype(at::kBFloat16));
+  }
+  return ws;
+}
+
+void moe_routed_w6a8_out_cuda(
+    at::Tensor& output,
+    at::Tensor const& hidden,
+    at::Tensor const& w1,
+    at::Tensor const& w1_scales,
+    at::Tensor const& w2,
+    at::Tensor const& w2_scales,
+    at::Tensor const& topk_weights,
+    at::Tensor const& topk_ids,
+    std::optional<at::Tensor> shared_output_arg,
+    std::optional<at::Tensor> shared_gate_arg) {
+  TORCH_CHECK(hidden.is_cuda() && hidden.is_contiguous() && hidden.dim() == 2 &&
+                  hidden.size(0) > 0 && hidden.size(1) == 2048 &&
+                  hidden.scalar_type() == at::kBFloat16,
+              "hidden must be contiguous CUDA bfloat16 [B,2048]");
+  c10::cuda::CUDAGuard device_guard(hidden.device());
+  auto const device = hidden.device();
+  int64_t const tokens64 = hidden.size(0);
+  int64_t const inter64 = w1.size(1) / 2;
+  TORCH_CHECK(w1.is_cuda() && w1.device() == device && w1.is_contiguous() &&
+                  w1.dim() == 3 && w1.scalar_type() == at::kByte &&
+                  w1.size(0) >= 256 && w1.size(1) == 2 * inter64 && w1.size(2) == 1536,
+              "w1 must be contiguous CUDA uint8 [E>=256,2*I,1536]");
+  TORCH_CHECK(w2.is_cuda() && w2.device() == device && w2.is_contiguous() &&
+                  w2.dim() == 3 && w2.scalar_type() == at::kByte &&
+                  w2.size(0) >= 256 && w2.size(1) == 2048 && w2.size(2) * 4 == inter64 * 3,
+              "w2 must be contiguous CUDA uint8 [E>=256,2048,I*3/4]");
+  TORCH_CHECK(w1_scales.is_cuda() && w1_scales.device() == device && w1_scales.is_contiguous() &&
+                  w1_scales.scalar_type() == at::kByte &&
+                  w1_scales.numel() >= 256 * 2 * inter64 * 64,
+              "w1_scales is invalid or too small");
+  TORCH_CHECK(w2_scales.is_cuda() && w2_scales.device() == device && w2_scales.is_contiguous() &&
+                  w2_scales.scalar_type() == at::kByte &&
+                  w2_scales.numel() >= 256 * 2048 * (inter64 / 32),
+              "w2_scales is invalid or too small");
+  TORCH_CHECK(topk_weights.is_cuda() && topk_weights.device() == device &&
+                  topk_weights.is_contiguous() && topk_weights.scalar_type() == at::kFloat &&
+                  topk_weights.sizes() == at::IntArrayRef({tokens64, 8}),
+              "topk_weights must be contiguous CUDA float32 [B,8]");
+  TORCH_CHECK(topk_ids.is_cuda() && topk_ids.device() == device &&
+                  topk_ids.is_contiguous() &&
+                  (topk_ids.scalar_type() == at::kInt || topk_ids.scalar_type() == at::kLong) &&
+                  topk_ids.sizes() == at::IntArrayRef({tokens64, 8}),
+              "topk_ids must be contiguous CUDA int32/int64 [B,8]");
+  TORCH_CHECK(output.is_cuda() && output.device() == device && output.is_contiguous() &&
+                  output.scalar_type() == at::kBFloat16 &&
+                  output.sizes() == at::IntArrayRef({tokens64, 2048}),
+              "output must be contiguous CUDA bfloat16 [B,2048]");
+
+  cudaDeviceProp const& props = *at::cuda::getDeviceProperties(hidden.get_device());
+  bool const aligned =
+      (reinterpret_cast<uintptr_t>(hidden.data_ptr()) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(w1.data_ptr()) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(w2.data_ptr()) & 15) == 0;
+  bool const use_fast = !qwen35_fast_disabled() && aligned &&
+      props.major == 12 && props.minor == 0 &&
+      tokens64 <= 128 && (inter64 == 256 || inter64 == 512) &&
+      topk_ids.scalar_type() == at::kInt;
+
+  if (use_fast) {
+    int const device_index = hidden.get_device();
+    auto stream = c10::cuda::getCurrentCUDAStream(device_index);
+    auto& ws = get_fused_moe_workspace(device_index, stream.stream());
+    int const tokens = static_cast<int>(tokens64);
+    int const inter = static_cast<int>(inter64);
+    int const routes = tokens * 8;
+
+    auto q_view = ws.quantized.slice(0, 0, tokens);
+    auto ls_view = ws.logical_scales.slice(0, 0, tokens);
+
+    mxfp6_w6a8_qwen35_fast::launch_quant_mxfp8_fast(
+        q_view, ls_view, nullptr, hidden, /*use_pdl=*/true, device_index, stream.stream());
+
+    if (tokens == 1 && !shared_output_arg.has_value()) {
+      int const w1_splits = (inter == 256) ? 4 : 2;
+      int const w2_splits = 2;
+      mxfp6_w6a8_qwen35_fast::launch_w1_splitk_silu_mxfp8_b1_inter_fast(
+          ws.activated.data_ptr<uint8_t>(),
+          ws.activated_scales.data_ptr<uint8_t>(),
+          q_view.data_ptr<uint8_t>(),
+          ls_view.data_ptr<uint8_t>(),
+          w1.data_ptr<uint8_t>(),
+          w1_scales.data_ptr<uint8_t>(),
+          topk_ids.data_ptr<int32_t>(),
+          256, inter, w1_splits, /*include_shared=*/false, device_index, stream.stream());
+      mxfp6_w6a8_qwen35_fast::launch_w2_splitk_reduce_b1_inter_fast(
+          reinterpret_cast<__nv_bfloat16*>(output.data_ptr()),
+          ws.activated.data_ptr<uint8_t>(),
+          ws.activated_scales.data_ptr<uint8_t>(),
+          w2.data_ptr<uint8_t>(),
+          w2_scales.data_ptr<uint8_t>(),
+          topk_ids.data_ptr<int32_t>(),
+          topk_weights.data_ptr<float>(),
+          nullptr,
+          256, inter, w2_splits, /*include_shared=*/false,
+          /*pre_pdl_weight_prefetch=*/true, device_index, stream.stream());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+
+    auto eo_view = ws.expert_offsets.slice(0, 0, 257);
+    auto so_view = ws.scale_offsets.slice(0, 0, 257);
+    auto inv_view = ws.inverse_permutation.slice(0, 0, routes);
+    auto src_view = ws.source_tokens.slice(0, 0, routes);
+    auto* tile_map_ptr = reinterpret_cast<mxfp6_w6a8_qwen35_fast::CompactTileEntry*>(
+        ws.tile_map.data_ptr<uint8_t>());
+
+    mxfp6_w6a8_qwen35_fast::launch_plan_lpt_routes_fast(
+        topk_ids.data_ptr<int32_t>(),
+        tokens,
+        eo_view.data_ptr<int64_t>(),
+        so_view.data_ptr<int64_t>(),
+        inv_view.data_ptr<int32_t>(),
+        src_view.data_ptr<int32_t>(),
+        ws.tile_count.data_ptr<int32_t>(),
+        tile_map_ptr,
+        /*wait_pdl_before_hist=*/false,
+        /*use_pdl=*/true,
+        /*include_shared=*/false,
+        stream.stream());
+
+    int const max_tiles = std::min(routes, 256 + (routes + 15) / 16);
+    auto act_view = ws.activated.view({-1}).slice(0, 0, int64_t(routes) * inter).view({routes, inter});
+    mxfp6_w6a8_qwen35_fast::launch_grouped_w1_silu_compact_fast(
+        act_view.data_ptr<uint8_t>(),
+        ws.activated_scales.data_ptr<uint8_t>(),
+        q_view.data_ptr<uint8_t>(),
+        ls_view.data_ptr<uint8_t>(),
+        w1.data_ptr<uint8_t>(),
+        w1_scales.data_ptr<uint8_t>(),
+        eo_view.data_ptr<int64_t>(),
+        so_view.data_ptr<int64_t>(),
+        src_view.data_ptr<int32_t>(),
+        ws.tile_count.data_ptr<int32_t>(),
+        tile_map_ptr,
+        256,
+        inter,
+        max_tiles,
+        /*indirect=*/true,
+        /*use_logical_scales=*/true,
+        /*use_pdl=*/true,
+        device_index,
+        stream.stream());
+
+    auto routed_view = ws.routed_output.slice(0, 0, routes);
+    mxfp6_w6a8_moe_grouped::launch_moe_sb_direct_pre_pdl(
+        routed_view,
+        act_view,
+        ws.activated_scales,
+        w2,
+        w2_scales,
+        eo_view,
+        so_view,
+        256,
+        routes,
+        2048,
+        inter,
+        device_index,
+        /*use_pdl=*/true);
+
+    moe_reduce_out_cuda(
+        output,
+        routed_view,
+        topk_weights,
+        inv_view,
+        shared_output_arg,
+        shared_gate_arg,
+        /*use_pdl=*/true);
+    return;
+  }
+
+  // Fallback for B > 128 or non-int32 / non-fast shapes.
+  auto [quantized, logical_scales] = quantize_mxfp8_logical_cuda(hidden);
+  int64_t const routes = tokens64 * 8;
+  at::Tensor permuted = at::empty({routes, 2048}, quantized.options());
+  at::Tensor ids_i32 = topk_ids.scalar_type() == at::kInt ? topk_ids : topk_ids.to(at::kInt);
+  auto [packed_scales, expert_offsets, scale_offsets, inverse_permutation] =
+      route_mxfp8_out_cuda(quantized, logical_scales, ids_i32, std::nullopt, 256, permuted, false);
+  at::Tensor w1_routed = w1.narrow(0, 0, 256);
+  at::Tensor w2_routed = w2.narrow(0, 0, 256);
+  at::Tensor gate_up = at::empty({routes, 2 * inter64}, hidden.options().dtype(at::kBFloat16));
+  grouped_gemm_w6a8_out_cuda(gate_up, permuted, packed_scales, w1_routed, w1_scales.narrow(0, 0, 256), expert_offsets, scale_offsets, 0, true);
+  auto [activated, activated_scales, _ignored] = silu_and_mul_mxfp8_grouped_cuda(gate_up, expert_offsets, scale_offsets);
+  at::Tensor routed_out = at::empty({routes, 2048}, hidden.options().dtype(at::kBFloat16));
+  grouped_gemm_w6a8_out_cuda(routed_out, activated, activated_scales, w2_routed, w2_scales.narrow(0, 0, 256), expert_offsets, scale_offsets, 0, true);
+  moe_reduce_out_cuda(output, routed_out, topk_weights, inverse_permutation, shared_output_arg, shared_gate_arg, true);
+}
+
+void moe_layer_w6a8_out_cuda(
+    at::Tensor& output,
+    at::Tensor const& hidden,
+    at::Tensor const& combined_gate,
+    at::Tensor const& w1,
+    at::Tensor const& w1_scales,
+    at::Tensor const& w2,
+    at::Tensor const& w2_scales,
+    bool renormalize) {
+  TORCH_CHECK(hidden.is_cuda() && hidden.is_contiguous() && hidden.dim() == 2 &&
+                  hidden.size(0) > 0 && hidden.size(1) == 2048 &&
+                  hidden.scalar_type() == at::kBFloat16,
+              "hidden must be contiguous CUDA bfloat16 [B,2048]");
+  c10::cuda::CUDAGuard device_guard(hidden.device());
+  auto const device = hidden.device();
+  int64_t const tokens64 = hidden.size(0);
+  int64_t const inter64 = w1.size(1) / 2;
+  TORCH_CHECK(combined_gate.is_cuda() && combined_gate.device() == device &&
+                  combined_gate.is_contiguous() && combined_gate.scalar_type() == at::kBFloat16 &&
+                  combined_gate.sizes() == at::IntArrayRef({257, 2048}),
+              "combined_gate must be contiguous CUDA bfloat16 [257,2048]");
+  TORCH_CHECK(w1.is_cuda() && w1.device() == device && w1.is_contiguous() &&
+                  w1.dim() == 3 && w1.scalar_type() == at::kByte &&
+                  w1.size(0) == 257 && w1.size(1) == 2 * inter64 && w1.size(2) == 1536,
+              "w1 must be contiguous CUDA uint8 [257,2*I,1536]");
+  TORCH_CHECK(w2.is_cuda() && w2.device() == device && w2.is_contiguous() &&
+                  w2.dim() == 3 && w2.scalar_type() == at::kByte &&
+                  w2.size(0) == 257 && w2.size(1) == 2048 && w2.size(2) * 4 == inter64 * 3,
+              "w2 must be contiguous CUDA uint8 [257,2048,I*3/4]");
+  TORCH_CHECK(w1_scales.is_cuda() && w1_scales.device() == device && w1_scales.is_contiguous() &&
+                  w1_scales.scalar_type() == at::kByte &&
+                  w1_scales.numel() >= 257 * 2 * inter64 * 64,
+              "w1_scales is invalid or too small");
+  TORCH_CHECK(w2_scales.is_cuda() && w2_scales.device() == device && w2_scales.is_contiguous() &&
+                  w2_scales.scalar_type() == at::kByte &&
+                  w2_scales.numel() >= 257 * 2048 * (inter64 / 32),
+              "w2_scales is invalid or too small");
+  TORCH_CHECK(output.is_cuda() && output.device() == device && output.is_contiguous() &&
+                  output.scalar_type() == at::kBFloat16 &&
+                  output.sizes() == at::IntArrayRef({tokens64, 2048}),
+              "output must be contiguous CUDA bfloat16 [B,2048]");
+
+  cudaDeviceProp const& props = *at::cuda::getDeviceProperties(hidden.get_device());
+  bool const aligned =
+      (reinterpret_cast<uintptr_t>(hidden.data_ptr()) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(combined_gate.data_ptr()) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(w1.data_ptr()) & 15) == 0 &&
+      (reinterpret_cast<uintptr_t>(w2.data_ptr()) & 15) == 0;
+  bool const use_fast = !qwen35_fast_disabled() && aligned &&
+      props.major == 12 && props.minor == 0 &&
+      tokens64 <= 128 && (inter64 == 256 || inter64 == 512);
+
+  if (use_fast) {
+    int const device_index = hidden.get_device();
+    auto stream = c10::cuda::getCurrentCUDAStream(device_index);
+    auto& ws = get_fused_moe_workspace(device_index, stream.stream());
+    int const tokens = static_cast<int>(tokens64);
+    int const inter = static_cast<int>(inter64);
+    int const routes = tokens * 8;
+    int const total_rows = tokens * 9;
+
+    auto q_view = ws.quantized.slice(0, 0, tokens);
+    auto ls_view = ws.logical_scales.slice(0, 0, tokens);
+    auto tw_view = ws.topk_weights.slice(0, 0, tokens);
+    auto ti_view = ws.topk_ids.slice(0, 0, tokens);
+    auto sg_view = ws.shared_gate.slice(0, 0, tokens);
+
+    if (tokens == 1) {
+      auto rl_view = ws.combined_logits.view({-1}).slice(0, 0, 256).view({1, 256});
+      mxfp6_w6a8_qwen35_fast::launch_router_quant_fast(
+          q_view, ls_view, rl_view, tw_view, ti_view, sg_view,
+          hidden, combined_gate, nullptr, renormalize, device_index, stream.stream());
+      int const w1_splits = (inter == 256) ? 4 : 2;
+      int const w2_splits = 2;
+      mxfp6_w6a8_qwen35_fast::launch_w1_splitk_silu_mxfp8_b1_inter_fast(
+          ws.activated.data_ptr<uint8_t>(),
+          ws.activated_scales.data_ptr<uint8_t>(),
+          q_view.data_ptr<uint8_t>(),
+          ls_view.data_ptr<uint8_t>(),
+          w1.data_ptr<uint8_t>(),
+          w1_scales.data_ptr<uint8_t>(),
+          ti_view.data_ptr<int32_t>(),
+          257, inter, w1_splits, /*include_shared=*/true, device_index, stream.stream());
+      mxfp6_w6a8_qwen35_fast::launch_w2_splitk_reduce_b1_inter_fast(
+          reinterpret_cast<__nv_bfloat16*>(output.data_ptr()),
+          ws.activated.data_ptr<uint8_t>(),
+          ws.activated_scales.data_ptr<uint8_t>(),
+          w2.data_ptr<uint8_t>(),
+          w2_scales.data_ptr<uint8_t>(),
+          ti_view.data_ptr<int32_t>(),
+          tw_view.data_ptr<float>(),
+          reinterpret_cast<__nv_bfloat16 const*>(sg_view.data_ptr()),
+          257, inter, w2_splits, /*include_shared=*/true,
+          /*pre_pdl_weight_prefetch=*/true, device_index, stream.stream());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+
+    if (inter == 256 && (tokens == 2 || tokens == 4)) {
+      auto rl_view = ws.combined_logits.view({-1}).slice(0, 0, tokens * 256).view({tokens, 256});
+      mxfp6_w6a8_qwen35_fast::launch_router_quant_fast(
+          q_view, ls_view, rl_view, tw_view, ti_view, sg_view,
+          hidden, combined_gate, nullptr, renormalize, device_index, stream.stream());
+      auto act_sb = ws.activated.view({-1}).slice(0, 0, int64_t(total_rows) * inter).view({total_rows, inter});
+      auto act_s_sb = ws.activated_scales.view({-1}).slice(0, 0, int64_t(total_rows) * 8).view({total_rows, 8});
+      mxfp6_w6a8_qwen35_fast::launch_w1_splitk_silu_mxfp8_fast(
+          act_sb, act_s_sb, q_view, ls_view, w1, w1_scales, nullptr, nullptr, ti_view,
+          /*include_shared=*/true, device_index, stream.stream());
+      mxfp6_w6a8_qwen35_fast::launch_w2_reduce_tma_fast(
+          output, act_sb, act_s_sb, w2, w2_scales, nullptr, nullptr, ti_view, tw_view, sg_view,
+          /*gate_type=*/3, /*gate_stride=*/1, /*gate_column=*/0, /*use_pdl=*/true,
+          device_index, stream.stream());
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+
+    if (tokens == 2 || tokens == 4 || tokens == 8) {
+      auto rl_view = ws.combined_logits.view({-1}).slice(0, 0, tokens * 256).view({tokens, 256});
+      mxfp6_w6a8_qwen35_fast::launch_router_quant_fast(
+          q_view, ls_view, rl_view, tw_view, ti_view, sg_view,
+          hidden, combined_gate, nullptr, renormalize, device_index, stream.stream());
+    } else {
+      auto rl_view = ws.combined_logits.view({-1}).slice(0, 0, tokens * 256).view({tokens, 256});
+      at::mm_out(rl_view, hidden, combined_gate.slice(0, 0, 256).t());
+      mxfp6_w6a8_qwen35_fast::launch_quant_topk_noncoop_fast(
+          reinterpret_cast<__nv_bfloat16*>(sg_view.data_ptr()),
+          reinterpret_cast<__nv_bfloat16 const*>(combined_gate.data_ptr()) + 256 * 2048,
+          q_view.data_ptr<uint8_t>(),
+          ls_view.data_ptr<uint8_t>(),
+          nullptr,
+          tw_view.data_ptr<float>(),
+          ti_view.data_ptr<int32_t>(),
+          reinterpret_cast<__nv_bfloat16 const*>(hidden.data_ptr()),
+          reinterpret_cast<__nv_bfloat16 const*>(rl_view.data_ptr()),
+          tokens,
+          /*logits_stride=*/256,
+          renormalize,
+          /*use_pdl=*/true,
+          stream.stream());
+    }
+
+    auto inv_view = ws.inverse_permutation.slice(0, 0, routes);
+    auto src_view = ws.source_tokens.slice(0, 0, total_rows);
+    auto* tile_map_ptr = reinterpret_cast<mxfp6_w6a8_qwen35_fast::CompactTileEntry*>(
+        ws.tile_map.data_ptr<uint8_t>());
+
+    mxfp6_w6a8_qwen35_fast::launch_plan_lpt_routes_fast(
+        ti_view.data_ptr<int32_t>(),
+        tokens,
+        ws.expert_offsets.data_ptr<int64_t>(),
+        ws.scale_offsets.data_ptr<int64_t>(),
+        inv_view.data_ptr<int32_t>(),
+        src_view.data_ptr<int32_t>(),
+        ws.tile_count.data_ptr<int32_t>(),
+        tile_map_ptr,
+        /*wait_pdl_before_hist=*/true,
+        /*use_pdl=*/true,
+        /*include_shared=*/true,
+        stream.stream());
+
+    int const max_tiles = std::min(routes, 256 + (routes + 15) / 16) + (tokens + 15) / 16;
+    auto act_view = ws.activated.view({-1}).slice(0, 0, int64_t(total_rows) * inter).view({total_rows, inter});
+    mxfp6_w6a8_qwen35_fast::launch_grouped_w1_silu_compact_fast(
+        act_view.data_ptr<uint8_t>(),
+        ws.activated_scales.data_ptr<uint8_t>(),
+        q_view.data_ptr<uint8_t>(),
+        ls_view.data_ptr<uint8_t>(),
+        w1.data_ptr<uint8_t>(),
+        w1_scales.data_ptr<uint8_t>(),
+        ws.expert_offsets.data_ptr<int64_t>(),
+        ws.scale_offsets.data_ptr<int64_t>(),
+        src_view.data_ptr<int32_t>(),
+        ws.tile_count.data_ptr<int32_t>(),
+        tile_map_ptr,
+        257,
+        inter,
+        max_tiles,
+        /*indirect=*/true,
+        /*use_logical_scales=*/true,
+        /*use_pdl=*/true,
+        device_index,
+        stream.stream());
+
+    auto routed_all_view = ws.routed_output.slice(0, 0, total_rows);
+    mxfp6_w6a8_moe_grouped::launch_moe_sb_direct_pre_pdl(
+        routed_all_view,
+        act_view,
+        ws.activated_scales,
+        w2,
+        w2_scales,
+        ws.expert_offsets,
+        ws.scale_offsets,
+        257,
+        total_rows,
+        2048,
+        inter,
+        device_index,
+        /*use_pdl=*/true);
+
+    auto routed_view = ws.routed_output.slice(0, 0, routes);
+    auto shared_out_view = ws.routed_output.slice(0, routes, total_rows);
+    moe_reduce_out_cuda(
+        output,
+        routed_view,
+        tw_view,
+        inv_view,
+        shared_out_view,
+        sg_view,
+        /*use_pdl=*/true);
+    return;
+  }
+
+  // Fallback for B > 128 or unaligned inputs.
+  at::Tensor logits = at::matmul(hidden, combined_gate.t());
+  at::Tensor probs = at::softmax(logits.narrow(1, 0, 256), -1, at::kFloat);
+  auto [tw, ti_i64] = probs.topk(8, -1);
+  if (renormalize) {
+    tw = tw / tw.sum(-1, true);
+  }
+  auto [quantized, logical_scales] = quantize_mxfp8_logical_cuda(hidden);
+  int64_t const total_rows = tokens64 * 9;
+  int64_t const routes = tokens64 * 8;
+  at::Tensor permuted = at::empty({total_rows, 2048}, quantized.options());
+  auto [packed_scales, expert_offsets, scale_offsets, inverse_permutation] =
+      route_mxfp8_out_cuda(quantized, logical_scales, ti_i64.to(at::kInt), std::nullopt, 257, permuted, true);
+  at::Tensor gate_up = at::empty({total_rows, 2 * inter64}, hidden.options().dtype(at::kBFloat16));
+  grouped_gemm_w6a8_out_cuda(gate_up, permuted, packed_scales, w1, w1_scales, expert_offsets, scale_offsets, 0, true);
+  auto [activated, activated_scales, _ignored] = silu_and_mul_mxfp8_grouped_cuda(gate_up, expert_offsets, scale_offsets);
+  at::Tensor routed_all = at::empty({total_rows, 2048}, hidden.options().dtype(at::kBFloat16));
+  grouped_gemm_w6a8_out_cuda(routed_all, activated, activated_scales, w2, w2_scales, expert_offsets, scale_offsets, 0, true);
+  moe_reduce_out_cuda(
+      output,
+      routed_all.slice(0, 0, routes),
+      tw,
+      inverse_permutation,
+      routed_all.slice(0, routes, total_rows),
+      logits.narrow(1, 256, 1).contiguous(),
+      true);
+}
+
 }  // namespace mxfp6_gemm::torch_ext
 
 TORCH_LIBRARY_FRAGMENT(mxfp6, m) {
@@ -10890,6 +11385,14 @@ TORCH_LIBRARY_FRAGMENT(mxfp6, m) {
   m.def(
       "moe_reduce_array_out(Tensor(a!) output, Tensor combined_output, "
       "Tensor topk_weights, Tensor shared_gate) -> ()");
+  m.def(
+      "moe_routed_w6a8_out(Tensor(a!) output, Tensor hidden, Tensor w1, "
+      "Tensor w1_scales, Tensor w2, Tensor w2_scales, Tensor topk_weights, "
+      "Tensor topk_ids, Tensor? shared_output=None, Tensor? shared_gate=None) -> ()");
+  m.def(
+      "moe_layer_w6a8_out(Tensor(a!) output, Tensor hidden, "
+      "Tensor combined_gate, Tensor w1, Tensor w1_scales, Tensor w2, "
+      "Tensor w2_scales, bool renormalize=True) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(mxfp6, CUDA, m) {
@@ -10970,4 +11473,10 @@ TORCH_LIBRARY_IMPL(mxfp6, CUDA, m) {
   m.impl(
       "moe_reduce_array_out",
       &mxfp6_gemm::torch_ext::moe_reduce_array_out_cuda);
+  m.impl(
+      "moe_routed_w6a8_out",
+      &mxfp6_gemm::torch_ext::moe_routed_w6a8_out_cuda);
+  m.impl(
+      "moe_layer_w6a8_out",
+      &mxfp6_gemm::torch_ext::moe_layer_w6a8_out_cuda);
 }

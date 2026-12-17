@@ -905,6 +905,76 @@ def moe_reduce_out(
     )
 
 
+def moe_routed_w6a8_out(
+    output: torch.Tensor,
+    hidden: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scales: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scales: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    shared_output: torch.Tensor | None = None,
+    shared_gate: torch.Tensor | None = None,
+) -> None:
+    """Run fused end-to-end routed MXFP6 MoE (quant + LPT route + W1/SiLU + pre-PDL W2 + reduce)."""
+    if (
+        hidden.device.type != "cuda"
+        or hidden.dtype != torch.bfloat16
+        or hidden.ndim != 2
+        or hidden.shape[1] != 2048
+        or not hidden.is_contiguous()
+    ):
+        raise ValueError("hidden must be contiguous CUDA bfloat16 [B,2048]")
+    _require_sm120(hidden.device)
+    load_library()
+    torch.ops.mxfp6.moe_routed_w6a8_out(
+        output,
+        hidden,
+        w1,
+        w1_scales,
+        w2,
+        w2_scales,
+        topk_weights,
+        topk_ids,
+        shared_output,
+        shared_gate,
+    )
+
+
+def moe_layer_w6a8_out(
+    output: torch.Tensor,
+    hidden: torch.Tensor,
+    combined_gate: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scales: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scales: torch.Tensor,
+    renormalize: bool = True,
+) -> None:
+    """Run fused full-layer MXFP6 MoE (router + shared_gate + quant + routed + shared + reduce)."""
+    if (
+        hidden.device.type != "cuda"
+        or hidden.dtype != torch.bfloat16
+        or hidden.ndim != 2
+        or hidden.shape[1] != 2048
+        or not hidden.is_contiguous()
+    ):
+        raise ValueError("hidden must be contiguous CUDA bfloat16 [B,2048]")
+    _require_sm120(hidden.device)
+    load_library()
+    torch.ops.mxfp6.moe_layer_w6a8_out(
+        output,
+        hidden,
+        combined_gate,
+        w1,
+        w1_scales,
+        w2,
+        w2_scales,
+        renormalize,
+    )
+
+
 def moe_reduce_tp2_out(
     output: torch.Tensor,
     routed_output: torch.Tensor,

@@ -50,7 +50,7 @@ def evaluate_policy(
         if k % 512 == 0 and k >= int(sb["deep_k_min"]):
             tiles_64 = e_act * _cdiv(n, 64)
             ultra_sparse = (
-                tiles_64 < s
+                (s // 2) <= tiles_64 < s
                 and num_experts > e_act * int(sb["sparse_expert_ratio"])
             )
             wide_n = n >= int(sb["wide_n_per_sm"]) * s
@@ -175,7 +175,7 @@ inline int select_moe_config(
     if (k % 512 == 0 && k >= {int(sb["deep_k_min"])}) {{
       int const tiles_64 = e_act * cdiv(n, 64);
       bool const ultra_sparse =
-          (tiles_64 < s) && (num_experts > e_act * {int(sb["sparse_expert_ratio"])});
+          (tiles_64 >= s / 2) && (tiles_64 < s) && (num_experts > e_act * {int(sb["sparse_expert_ratio"])});
       bool const wide_n = (n >= {int(sb["wide_n_per_sm"])} * s);
       if (ultra_sparse || wide_n) {{
         return kCfgDirSb64x8K256Wk2;

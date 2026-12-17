@@ -76,6 +76,154 @@ inline std::pair<int32_t*, MoeTileEntry*> get_tile_workspace(
       reinterpret_cast<MoeTileEntry*>(ws.tile_map.data_ptr<uint8_t>())};
 }
 
+// 1-CTA LPT two-bucket prefix-scan builder producing compact non-empty row-tiles.
+// Hot experts (rows > 8) are emitted first, then cold experts (1 <= rows <= 8).
+// Upstream-written pointers omit `__restrict__` so nvcc/ptxas does not emit .nc
+// (LDG.E.CONSTANT) loads and hoist them above `griddepcontrol.wait`.
+template <int TileRow>
+__global__ __launch_bounds__(256, 1) void prepare_moe_tiles_lpt_kernel(
+    int64_t const* expert_offsets,
+    int num_experts,
+    int32_t* __restrict__ tile_count_out,
+    MoeTileEntry* __restrict__ tile_map,
+    bool pdl) {
+  mxfp_common::dependent_prologue(pdl);
+  constexpr int kThreads = 256;
+  constexpr int kWarps = kThreads / 32;
+  __shared__ int32_t warp_hot[kWarps];
+  __shared__ int32_t warp_cold[kWarps];
+  __shared__ int32_t running_hot;
+  __shared__ int32_t total_hot;
+  __shared__ int32_t running_cold;
+
+  int const tid = threadIdx.x;
+  int const lane = tid & 31;
+  int const warp = tid >> 5;
+  if (tid == 0) {
+    running_hot = 0;
+    running_cold = 0;
+  }
+  __syncthreads();
+
+  // Pass 1: count hot tiles across all experts so we know total_hot before writing cold tiles.
+  for (int base_e = 0; base_e < num_experts; base_e += kThreads) {
+    int const e = base_e + tid;
+    int32_t hot_cnt = 0;
+    if (e < num_experts) {
+      int32_t const rows = static_cast<int32_t>(expert_offsets[e + 1] - expert_offsets[e]);
+      if (rows > 8) {
+        hot_cnt = (rows + TileRow - 1) / TileRow;
+      }
+    }
+    int32_t p_hot = hot_cnt;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      int32_t prior = __shfl_up_sync(0xffffffffu, p_hot, offset);
+      if (lane >= offset) p_hot += prior;
+    }
+    if (lane == 31) warp_hot[warp] = p_hot;
+    __syncthreads();
+    if (warp == 0) {
+      int32_t wh = lane < kWarps ? warp_hot[lane] : 0;
+#pragma unroll
+      for (int offset = 1; offset < 32; offset <<= 1) {
+        int32_t prior = __shfl_up_sync(0xffffffffu, wh, offset);
+        if (lane >= offset) wh += prior;
+      }
+      if (lane < kWarps) warp_hot[lane] = wh;
+    }
+    __syncthreads();
+    if (tid == 0) {
+      running_hot += warp_hot[kWarps - 1];
+    }
+    __syncthreads();
+  }
+  if (tid == 0) {
+    total_hot = running_hot;
+    running_hot = 0;
+  }
+  __syncthreads();
+
+  // Pass 2: emit hot tiles into [0, total_hot) and cold tiles into [total_hot, total).
+  for (int base_e = 0; base_e < num_experts; base_e += kThreads) {
+    int const e = base_e + tid;
+    int32_t row_start = 0;
+    int32_t rows = 0;
+    int32_t hot_cnt = 0;
+    int32_t cold_cnt = 0;
+    if (e < num_experts) {
+      int64_t const rs = expert_offsets[e];
+      int64_t const re = expert_offsets[e + 1];
+      row_start = static_cast<int32_t>(rs);
+      rows = static_cast<int32_t>(re - rs);
+      if (rows > 8) {
+        hot_cnt = (rows + TileRow - 1) / TileRow;
+      } else if (rows > 0) {
+        cold_cnt = 1;
+      }
+    }
+
+    int32_t p_hot = hot_cnt;
+    int32_t p_cold = cold_cnt;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+      int32_t ph = __shfl_up_sync(0xffffffffu, p_hot, offset);
+      int32_t pc = __shfl_up_sync(0xffffffffu, p_cold, offset);
+      if (lane >= offset) {
+        p_hot += ph;
+        p_cold += pc;
+      }
+    }
+    if (lane == 31) {
+      warp_hot[warp] = p_hot;
+      warp_cold[warp] = p_cold;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+      int32_t wh = lane < kWarps ? warp_hot[lane] : 0;
+      int32_t wc = lane < kWarps ? warp_cold[lane] : 0;
+#pragma unroll
+      for (int offset = 1; offset < 32; offset <<= 1) {
+        int32_t ph = __shfl_up_sync(0xffffffffu, wh, offset);
+        int32_t pc = __shfl_up_sync(0xffffffffu, wc, offset);
+        if (lane >= offset) {
+          wh += ph;
+          wc += pc;
+        }
+      }
+      if (lane < kWarps) {
+        warp_hot[lane] = wh;
+        warp_cold[lane] = wc;
+      }
+    }
+    __syncthreads();
+
+    if (hot_cnt > 0) {
+      int32_t const hot_start = running_hot + (p_hot - hot_cnt) +
+                                (warp == 0 ? 0 : warp_hot[warp - 1]);
+      for (int32_t rt = 0; rt < hot_cnt; ++rt) {
+        tile_map[hot_start + rt] = MoeTileEntry{e, row_start, rows, rt * TileRow};
+      }
+    }
+    if (cold_cnt > 0) {
+      int32_t const cold_start = total_hot + running_cold + (p_cold - cold_cnt) +
+                                 (warp == 0 ? 0 : warp_cold[warp - 1]);
+      tile_map[cold_start] = MoeTileEntry{e, row_start, rows, 0};
+    }
+    __syncthreads();
+    if (tid == 0) {
+      running_hot += warp_hot[kWarps - 1];
+      running_cold += warp_cold[kWarps - 1];
+    }
+    __syncthreads();
+  }
+
+  if (tid == 0) {
+    *tile_count_out = total_hot + running_cold;
+  }
+}
+
 // 1-CTA prefix-scan builder producing compact non-empty row-tiles for arbitrary num_experts.
 // Upstream-written pointers omit `__restrict__` so nvcc/ptxas does not emit .nc
 // (LDG.E.CONSTANT) loads and hoist them above `griddepcontrol.wait`.
@@ -641,20 +789,84 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_gemm(
 
 // Direct-grid swapped kernel (`moe_sb_direct`): ZERO prepare_moe_tiles launch!
 // Grid Y enumerates experts, or candidate route starts for sparse decode.
+// When PrePdlWeightPrefetch == true, expert_offsets must already be populated
+// before the upstream PDL producer (e.g. W1), allowing stage-0 cold W6 TMA +
+// weight scales to overlap W1's tail epilogue before wait_on_dependent_grids().
+template <int BM, int BN, int BK, int Warps>
+__device__ __forceinline__ void sb_prefetch_w_only(
+    uint8_t* sm,
+    const uint8_t* expert_sw,
+    int pm_global_w, int pm_local_w,
+    int start, int n_cols, int k,
+    uint64_t hint_w,
+    CUtensorMap const* mw,
+    uint64_t* barrier) {
+  static_assert(BK % 128 == 0);
+  constexpr uint32_t kTxW = static_cast<uint32_t>((BM * BK * 3) / 4);
+  if (start < k) {
+    if (threadIdx.x == 0) {
+      mbarrier_expect_tx(barrier, kTxW);
+      cute::SM90_TMA_LOAD_3D::copy(mw, barrier, hint_w, sm, 0, pm_global_w, start / 128);
+    }
+#pragma unroll
+    for (int i = threadIdx.x; i < BM * (BK / 128); i += Warps * 32) {
+      int row = i / (BK / 128);
+      int g = (i % (BK / 128)) * 4;
+      int local_r = pm_local_w + row;
+      bool valid = local_r < n_cols && (start + g * 32 < k);
+      const uint8_t* src = expert_sw + (valid ? sf_index64(local_r, start / 32 + g, k) : 0);
+      copy4(sm + (BM + BN) * BK + row * (BK / 32) + g, src, valid);
+    }
+  }
+  asm volatile("cp.async.commit_group;");
+}
+
+template <int BM, int BN, int BK, int Warps>
+__device__ __forceinline__ void sb_prefetch_a_only(
+    uint8_t* sm,
+    const uint8_t* expert_sa,
+    int pn_global_a, int pn_local_a,
+    int start, int expert_rows, int k,
+    uint64_t hint_a,
+    CUtensorMap const* ma,
+    uint64_t* barrier) {
+  static_assert(BK % 128 == 0);
+  constexpr uint32_t kTxA = static_cast<uint32_t>(BN * BK);
+  if (start < k) {
+    if (threadIdx.x == 0) {
+      mbarrier_expect_tx(barrier, kTxA);
+      cute::SM90_TMA_LOAD_3D::copy(ma, barrier, hint_a, sm + BM * BK, 0, pn_global_a, start / 128);
+    }
+#pragma unroll
+    for (int i = threadIdx.x; i < BN * (BK / 128); i += Warps * 32) {
+      int row = i / (BK / 128);
+      int g = (i % (BK / 128)) * 4;
+      int local_r = pn_local_a + row;
+      bool valid = local_r < expert_rows && (start + g * 32 < k);
+      const uint8_t* src = expert_sa + (valid ? sf_index64(local_r, start / 32 + g, k) : 0);
+      copy4(sm + (BM + BN) * BK + (BM + row) * (BK / 32) + g, src, valid);
+    }
+  }
+  asm volatile("cp.async.commit_group;");
+}
+
 template <class ElementOut, int BM, int BN, int BK, int Stages,
-          int WarpM, int Warps, int WarpK = 1, bool Sparse = false>
+          int WarpM, int Warps, int WarpK = 1, bool Sparse = false,
+          bool PrePdlWeightPrefetch = false>
 __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
     const uint8_t* __restrict__ sw_bytes,
     const uint8_t* sa_bytes,
     const int64_t* expert_offsets,
     const int64_t* scale_offsets,
     ElementOut* __restrict__ out,
-    int n_cols, int k,
+    int num_experts, int n_cols, int k,
     const __grid_constant__ CUtensorMap mw,
     const __grid_constant__ CUtensorMap ma,
     bool pdl) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL)
-  mxfp_common::dependent_prologue(pdl);
+  if constexpr (!PrePdlWeightPrefetch) {
+    mxfp_common::dependent_prologue(pdl);
+  }
 
   int expert = blockIdx.y;
   int64_t row_start;
@@ -666,15 +878,24 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
     int const route = blockIdx.y;
     int const group = __popc(__ballot_sync(0xffffffffu,
         expert_offsets[(lane + 1) * 8] <= route));
-    if (group == 32) return;  // unused rows after expert mapping
-    int const offset = static_cast<int>(expert_offsets[group * 8 + min(lane, 8)]);
-    int const index = __popc(__ballot_sync(0xffffffffu,
-        lane < 8 && offset <= route)) - 1;
-    expert = group * 8 + index;
-    row_start = __shfl_sync(0xffffffffu, offset, index);
-    expert_rows = __shfl_sync(0xffffffffu, offset, index + 1) - row_start;
-    // The first row owns the whole expert, including any further BN tiles.
-    if (route != row_start) return;
+    if (group == 32) {
+      if (num_experts <= 256) return;
+      int64_t const sh_start = expert_offsets[256];
+      int const sh_rows = static_cast<int>(expert_offsets[257] - sh_start);
+      if (sh_rows <= 0 || route != sh_start) return;
+      expert = 256;
+      row_start = sh_start;
+      expert_rows = sh_rows;
+    } else {
+      int const offset = static_cast<int>(expert_offsets[group * 8 + min(lane, 8)]);
+      int const index = __popc(__ballot_sync(0xffffffffu,
+          lane < 8 && offset <= route)) - 1;
+      expert = group * 8 + index;
+      row_start = __shfl_sync(0xffffffffu, offset, index);
+      expert_rows = __shfl_sync(0xffffffffu, offset, index + 1) - row_start;
+      // The first row owns the whole expert, including any further BN tiles.
+      if (route != row_start) return;
+    }
   } else {
     row_start = expert_offsets[expert];
     expert_rows = static_cast<int>(expert_offsets[expert + 1] - row_start);
@@ -683,9 +904,14 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
 
   extern __shared__ __align__(1024) uint8_t storage[];
   __shared__ uint64_t barriers[Stages];
+  __shared__ uint64_t bar_a0[Stages];
   if (threadIdx.x == 0) {
 #pragma unroll
     for (int i = 0; i < Stages; ++i) mbarrier_init(&barriers[i], 1);
+    if constexpr (PrePdlWeightPrefetch) {
+#pragma unroll
+      for (int i = 0; i < Stages; ++i) mbarrier_init(&bar_a0[i], 1);
+    }
     cutlass::arch::fence_barrier_init();
   }
   __syncthreads();
@@ -710,15 +936,32 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
   const int pm_local_w = blockIdx.x * BM;
   const int pm_global_w = expert * n_cols + pm_local_w;
   const uint8_t* expert_sw = sw_bytes + int64_t(expert) * int64_t(n_cols) * (k >> 5);
-  const uint8_t* expert_sa = sa_bytes + scale_offsets[expert] * (k >> 5);
 
   const uint64_t hint_w = (expert_rows <= BN)
       ? uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST)
       : uint64_t(cute::TMA::CacheHintSm90::EVICT_NORMAL);
   constexpr uint64_t hint_a = uint64_t(cute::TMA::CacheHintSm90::EVICT_NORMAL);
 
+  if constexpr (PrePdlWeightPrefetch) {
+    // Prefetch first row-tile's initial stage(s) of W6 + weight scales BEFORE PDL wait.
+    if constexpr (Stages == 1) {
+      sb_prefetch_w_only<BM, BN, BK, Warps>(
+          storage, expert_sw, pm_global_w, pm_local_w, 0, n_cols, k, hint_w, &mw, &barriers[0]);
+    } else {
+#pragma unroll
+      for (int s = 0; s < Stages - 1; ++s) {
+        sb_prefetch_w_only<BM, BN, BK, Warps>(
+            storage + s * StageBytes, expert_sw, pm_global_w, pm_local_w,
+            s * BK, n_cols, k, hint_w, &mw, &barriers[s]);
+      }
+    }
+    mxfp_common::dependent_prologue(pdl);
+  }
+
+  const uint8_t* expert_sa = sa_bytes + scale_offsets[expert] * (k >> 5);
   uint32_t bar_phase = 0;
   int global_stage = 0;
+  bool pre_w_active = PrePdlWeightPrefetch;
 
   for (int row_base = 0; row_base < expert_rows; row_base += BN) {
     const int pn_local_a = row_base;
@@ -728,14 +971,24 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
 
     if constexpr (Stages == 1) {
       for (int it = 0; it < k_iters; ++it) {
-        sb_prefetch_stage<BM, BN, BK, Warps>(
-            storage, expert_sw, expert_sa,
-            pm_global_w, pm_local_w, pn_global_a, pn_local_a,
-            it * BK, n_cols, expert_rows, k, hint_w, hint_a,
-            &mw, &ma, &barriers[0]);
-        asm volatile("cp.async.wait_group 0;");
-        mbarrier_wait(&barriers[0], bar_phase);
-        bar_phase ^= 1;
+        if (pre_w_active && it == 0) {
+          sb_prefetch_a_only<BM, BN, BK, Warps>(
+              storage, expert_sa, pn_global_a, pn_local_a, 0, expert_rows, k, hint_a, &ma, &bar_a0[0]);
+          asm volatile("cp.async.wait_group 0;");
+          mbarrier_wait(&barriers[0], bar_phase);
+          mbarrier_wait(&bar_a0[0], 0);
+          bar_phase ^= 1;
+          pre_w_active = false;
+        } else {
+          sb_prefetch_stage<BM, BN, BK, Warps>(
+              storage, expert_sw, expert_sa,
+              pm_global_w, pm_local_w, pn_global_a, pn_local_a,
+              it * BK, n_cols, expert_rows, k, hint_w, hint_a,
+              &mw, &ma, &barriers[0]);
+          asm volatile("cp.async.wait_group 0;");
+          mbarrier_wait(&barriers[0], bar_phase);
+          bar_phase ^= 1;
+        }
         __syncthreads();
 
         const uint8_t* sm = storage;
@@ -806,10 +1059,17 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
       int ps = global_stage;
 #pragma unroll
       for (int s = 0; s < Stages - 1; ++s) {
-        sb_prefetch_stage<BM, BN, BK, Warps>(
-            storage + ps * StageBytes, expert_sw, expert_sa,
-            pm_global_w, pm_local_w, pn_global_a, pn_local_a,
-            s * BK, n_cols, expert_rows, k, hint_w, hint_a, &mw, &ma, &barriers[ps]);
+        if (pre_w_active) {
+          sb_prefetch_a_only<BM, BN, BK, Warps>(
+              storage + ps * StageBytes, expert_sa,
+              pn_global_a, pn_local_a, s * BK, expert_rows, k,
+              hint_a, &ma, &bar_a0[ps]);
+        } else {
+          sb_prefetch_stage<BM, BN, BK, Warps>(
+              storage + ps * StageBytes, expert_sw, expert_sa,
+              pm_global_w, pm_local_w, pn_global_a, pn_local_a,
+              s * BK, n_cols, expert_rows, k, hint_w, hint_a, &mw, &ma, &barriers[ps]);
+        }
         if (++ps == Stages) ps = 0;
       }
 
@@ -826,6 +1086,9 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
 
         asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 1));
         mbarrier_wait(&barriers[cur_s], cur_phase);
+        if (pre_w_active && it < Stages - 1) {
+          mbarrier_wait(&bar_a0[cur_s], 0);
+        }
         __syncthreads();
 
         const uint8_t* sm = storage + cur_s * StageBytes;
@@ -900,6 +1163,7 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
 
       asm volatile("cp.async.wait_group 0;");
       __syncthreads();
+      pre_w_active = false;
     }
 
     constexpr int Rows = BN;
@@ -1395,7 +1659,7 @@ void launch_moe_sb_typed(
 }
 
 template <class ElementOut, int BM, int BN, int BK, int Stages,
-          int WarpM, int Warps, int WarpK = 1>
+          int WarpM, int Warps, int WarpK = 1, bool PrePdlWeightPrefetch = false>
 void launch_moe_sb_direct_typed(
     at::Tensor& output,
     at::Tensor const& activation,
@@ -1412,11 +1676,11 @@ void launch_moe_sb_direct_typed(
 
   auto stream = at::cuda::getCurrentCUDAStream(device_index);
   // Below one routed row per four experts, skipping empty CTAs repays
-  // the two offset lookups. Keep the short-K TP2 down projection unchanged.
-  bool const sparse = num_experts == 256 && total_rows < 64 && k >= 512;
+  // the two offset lookups. Include k >= 256 (TP2 W2) and total_rows <= 64 (B=8).
+  bool const sparse = (num_experts == 256 || num_experts == 257) && total_rows <= 72 && k >= 256;
   auto fn = sparse
-      ? moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK, true>
-      : moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK>;
+      ? moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK, true, PrePdlWeightPrefetch>
+      : moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK, false, PrePdlWeightPrefetch>;
   struct SmemTag {};
   mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, device_index);
 
@@ -1435,7 +1699,7 @@ void launch_moe_sb_direct_typed(
       expert_offsets.data_ptr<int64_t>(),
       scale_offsets.data_ptr<int64_t>(),
       reinterpret_cast<ElementOut*>(output.data_ptr()),
-      n_cols, k, mw, ma, use_pdl);
+      num_experts, n_cols, k, mw, ma, use_pdl);
   TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
 }
 
@@ -1508,5 +1772,16 @@ void launch_moe_grouped(
     at::Tensor const& scale_offsets,
     int num_experts, int total_rows, int n_cols, int k,
     int device_index, bool use_pdl, int config_id);
+
+void launch_moe_sb_direct_pre_pdl(
+    at::Tensor& output,
+    at::Tensor const& activation,
+    at::Tensor const& activation_scales,
+    at::Tensor const& weight,
+    at::Tensor const& weight_scales,
+    at::Tensor const& expert_offsets,
+    at::Tensor const& scale_offsets,
+    int num_experts, int total_rows, int n_cols, int k,
+    int device_index, bool use_pdl);
 
 }  // namespace mxfp6_w6a8_moe_grouped
