@@ -904,7 +904,7 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
 
   extern __shared__ __align__(1024) uint8_t storage[];
   __shared__ uint64_t barriers[Stages];
-  __shared__ uint64_t bar_a0[Stages];
+  __shared__ uint64_t bar_a0[PrePdlWeightPrefetch ? Stages : 1];
   if (threadIdx.x == 0) {
 #pragma unroll
     for (int i = 0; i < Stages; ++i) mbarrier_init(&barriers[i], 1);
@@ -961,7 +961,7 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
   const uint8_t* expert_sa = sa_bytes + scale_offsets[expert] * (k >> 5);
   uint32_t bar_phase = 0;
   int global_stage = 0;
-  bool pre_w_active = PrePdlWeightPrefetch;
+  [[maybe_unused]] bool pre_w_active = PrePdlWeightPrefetch;
 
   for (int row_base = 0; row_base < expert_rows; row_base += BN) {
     const int pn_local_a = row_base;
@@ -971,14 +971,25 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
 
     if constexpr (Stages == 1) {
       for (int it = 0; it < k_iters; ++it) {
-        if (pre_w_active && it == 0) {
-          sb_prefetch_a_only<BM, BN, BK, Warps>(
-              storage, expert_sa, pn_global_a, pn_local_a, 0, expert_rows, k, hint_a, &ma, &bar_a0[0]);
-          asm volatile("cp.async.wait_group 0;");
-          mbarrier_wait(&barriers[0], bar_phase);
-          mbarrier_wait(&bar_a0[0], 0);
-          bar_phase ^= 1;
-          pre_w_active = false;
+        if constexpr (PrePdlWeightPrefetch) {
+          if (pre_w_active && it == 0) {
+            sb_prefetch_a_only<BM, BN, BK, Warps>(
+                storage, expert_sa, pn_global_a, pn_local_a, 0, expert_rows, k, hint_a, &ma, &bar_a0[0]);
+            asm volatile("cp.async.wait_group 0;");
+            mbarrier_wait(&barriers[0], bar_phase);
+            mbarrier_wait(&bar_a0[0], 0);
+            bar_phase ^= 1;
+            pre_w_active = false;
+          } else {
+            sb_prefetch_stage<BM, BN, BK, Warps>(
+                storage, expert_sw, expert_sa,
+                pm_global_w, pm_local_w, pn_global_a, pn_local_a,
+                it * BK, n_cols, expert_rows, k, hint_w, hint_a,
+                &mw, &ma, &barriers[0]);
+            asm volatile("cp.async.wait_group 0;");
+            mbarrier_wait(&barriers[0], bar_phase);
+            bar_phase ^= 1;
+          }
         } else {
           sb_prefetch_stage<BM, BN, BK, Warps>(
               storage, expert_sw, expert_sa,
@@ -1059,11 +1070,18 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
       int ps = global_stage;
 #pragma unroll
       for (int s = 0; s < Stages - 1; ++s) {
-        if (pre_w_active) {
-          sb_prefetch_a_only<BM, BN, BK, Warps>(
-              storage + ps * StageBytes, expert_sa,
-              pn_global_a, pn_local_a, s * BK, expert_rows, k,
-              hint_a, &ma, &bar_a0[ps]);
+        if constexpr (PrePdlWeightPrefetch) {
+          if (pre_w_active) {
+            sb_prefetch_a_only<BM, BN, BK, Warps>(
+                storage + ps * StageBytes, expert_sa,
+                pn_global_a, pn_local_a, s * BK, expert_rows, k,
+                hint_a, &ma, &bar_a0[ps]);
+          } else {
+            sb_prefetch_stage<BM, BN, BK, Warps>(
+                storage + ps * StageBytes, expert_sw, expert_sa,
+                pm_global_w, pm_local_w, pn_global_a, pn_local_a,
+                s * BK, n_cols, expert_rows, k, hint_w, hint_a, &mw, &ma, &barriers[ps]);
+          }
         } else {
           sb_prefetch_stage<BM, BN, BK, Warps>(
               storage + ps * StageBytes, expert_sw, expert_sa,
@@ -1086,8 +1104,10 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
 
         asm volatile("cp.async.wait_group %0;" :: "n"(Stages - 1));
         mbarrier_wait(&barriers[cur_s], cur_phase);
-        if (pre_w_active && it < Stages - 1) {
-          mbarrier_wait(&bar_a0[cur_s], 0);
+        if constexpr (PrePdlWeightPrefetch) {
+          if (pre_w_active && it < Stages - 1) {
+            mbarrier_wait(&bar_a0[cur_s], 0);
+          }
         }
         __syncthreads();
 
@@ -1163,7 +1183,9 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
 
       asm volatile("cp.async.wait_group 0;");
       __syncthreads();
-      pre_w_active = false;
+      if constexpr (PrePdlWeightPrefetch) {
+        pre_w_active = false;
+      }
     }
 
     constexpr int Rows = BN;

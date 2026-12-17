@@ -34,9 +34,9 @@ static void dispatch_moe_grouped_typed(
         return;
       }
       [[fallthrough]];
-    case 1:  // dir_sb_64x8_k256_wk2 (dir_sb_32x8_k256_wk2 Stages=1 for k==256 -> 4 CTAs/SM!)
+    case 1:  // dir_sb_64x8_k256_wk2 (Stages=1 for k==256 -> 4 CTAs/SM!)
       if (k == 256) {
-        launch_moe_sb_direct_typed<ElementOut, 32, 8, 256, 1, 2, 4, 2>(
+        launch_moe_sb_direct_typed<ElementOut, 64, 8, 256, 1, 4, 8, 2>(
             output, activation, activation_scales, weight, weight_scales,
             expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
             device_index, use_pdl);
@@ -140,7 +140,7 @@ void launch_moe_sb_direct_pre_pdl(
     int device_index, bool use_pdl) {
   auto launch_typed = [&]<class ElementOut>() {
     if (k == 256) {
-      launch_moe_sb_direct_typed<ElementOut, 32, 8, 256, 1, 2, 4, 2, true>(
+      launch_moe_sb_direct_typed<ElementOut, 64, 8, 256, 1, 4, 8, 2, true>(
           output, activation, activation_scales, weight, weight_scales,
           expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
           device_index, use_pdl);

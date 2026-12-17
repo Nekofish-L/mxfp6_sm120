@@ -8222,6 +8222,16 @@ void grouped_gemm_w6a8_out_cuda(
       (k % 128 == 0) &&
       (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0 &&
       (reinterpret_cast<uintptr_t>(activation.data_ptr()) & 15) == 0) {
+    if (selected_tile_n == -11 && use_pdl &&
+        num_experts == 256 && n == 2048 && k == 256 &&
+        mxfp6_w6a8_moe_dispatch::select_moe_config(
+            static_cast<int>(m), 256, 2048, 256, properties.multiProcessorCount) == 1) {
+      mxfp6_w6a8_moe_grouped::launch_moe_sb_direct_pre_pdl(
+          output, activation, activation_scales, weight, weight_scales,
+          expert_offsets, scale_offsets, 256, static_cast<int>(m), 2048, 256,
+          device_index, use_pdl);
+      return;
+    }
     launch_moe_grouped_policy(
         output, activation, activation_scales, weight, weight_scales,
         expert_offsets, scale_offsets,
