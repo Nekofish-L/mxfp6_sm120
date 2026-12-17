@@ -411,3 +411,36 @@ def test_qwen4_gr_pdl_consumers_wait_before_reading_inputs(weights, tmp_path, mo
         assert rc == 0
         out_dec, _ = mxfp6.qwen4_gr_decode(x_buf, down, up, schedule="auto")
         assert torch.equal(out_dec, ref_dec)
+
+
+@pytest.mark.parametrize("m", [1, 8, 9, 15, 16, 17, 31, 32, 33, 64, 127, 128])
+def test_gr_bf16_only_graph_matches_quantizing_path(weights, m):
+    """Check early prefetch and direct stores, including incomplete tiles."""
+    (_, down, _), (_, up, _) = weights
+    gen = torch.Generator(device="cuda").manual_seed(507 + m)
+
+    def rand(*shape):
+        return torch.randn(shape, generator=gen, device="cuda", dtype=torch.bfloat16)
+
+    res, prev, gate = rand(m, 8192), rand(m, 2048), rand(m, 4)
+    norm, injection = rand(8192) * 0.1, rand(4, 8192) * (8192**-0.5)
+
+    def run(emit):
+        return mxfp6.qwen4_gr_forward(
+            res, norm, down, up, prev_block_output=prev, prev_injection=gate,
+            injection_weight=injection, emit_mxfp8=emit,
+            schedule="3launch_nopdl" if emit else "3launch",
+        )
+
+    run(False)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run(False)
+    for _ in range(3):
+        res.normal_(generator=gen)
+        prev.normal_(generator=gen)
+        ref = run(True)
+        graph.replay()
+        assert out[2] is None and out[3] is None
+        for i in (0, 1, 4):
+            assert torch.equal(out[i].view(torch.uint8), ref[i].view(torch.uint8))

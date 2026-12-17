@@ -175,6 +175,44 @@ inline CUtensorMap make_fp6_tma_3d(void* ptr, int64_t rows, int k, int box_rows,
 // 1. Fast 1-Wave Non-Cooperative Router + MXFP8 Quantization (M=1,2,4,8,16)
 // ============================================================================
 
+// Each lane owns eight nonnegative, finite probabilities in expert-ID
+// order. Signed integer max preserves their FP32 ordering and ranks the
+// negative sentinel below zero, including when softmax underflows.
+__device__ __forceinline__ void warp_select_top8(
+    float (&probs)[8], int const (&ids)[8], int lane, bool renormalize,
+    float* weights, int32_t* indices) {
+  float selected[kTopK];
+  float sum = 0.0f;
+#pragma unroll
+  for (int choice = 0; choice < kTopK; ++choice) {
+    int best = __float_as_int(probs[0]);
+#pragma unroll
+    for (int i = 1; i < 8; ++i) best = max(best, __float_as_int(probs[i]));
+    float const value = __int_as_float(__reduce_max_sync(0xffffffffu, best));
+    // Prefer the smallest expert ID on ties, both within and across lanes.
+    int id = kRoutedExperts;
+#pragma unroll
+    for (int i = 7; i >= 0; --i) {
+      if (probs[i] == value) id = ids[i];
+    }
+    id = __reduce_min_sync(0xffffffffu, id);
+    if (lane == 0) indices[choice] = id;
+    selected[choice] = value;
+    sum += value;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      if (ids[i] == id) probs[i] = -1.0f;
+    }
+  }
+  if (lane == 0) {
+    float const inv = sum > 0.0f ? 1.0f / sum : 0.0f;
+#pragma unroll
+    for (int i = 0; i < kTopK; ++i) {
+      weights[i] = renormalize ? selected[i] * inv : selected[i];
+    }
+  }
+}
+
 template <int Tokens, bool SeparateShared>
 __global__ __launch_bounds__(256, 2)
 void router_quant_fast_kernel(
@@ -352,45 +390,8 @@ void router_quant_fast_kernel(
       if (isnan(probabilities[v]) || isinf(probabilities[v])) probabilities[v] = 0.0f;
     }
 
-#pragma unroll
-    for (int choice = 0; choice < kTopK; ++choice) {
-      float cand = probabilities[0];
-      int cand_e = expert_ids[0];
-#pragma unroll
-      for (int v = 1; v < 8; ++v) {
-        if (probabilities[v] > cand) {
-          cand = probabilities[v];
-          cand_e = expert_ids[v];
-        }
-      }
-#pragma unroll
-      for (int mask = 16; mask > 0; mask >>= 1) {
-        float oc = __shfl_xor_sync(0xffffffffu, cand, mask);
-        int oe = __shfl_xor_sync(0xffffffffu, cand_e, mask);
-        if (oc > cand || (oc == cand && oe < cand_e)) {
-          cand = oc;
-          cand_e = oe;
-        }
-      }
-      if (lane == 0) {
-        topk_weights[token * kTopK + choice] = cand;
-        topk_ids[token * kTopK + choice] = cand_e;
-      }
-      if (choice + 1 < kTopK) {
-#pragma unroll
-        for (int v = 0; v < 8; ++v) {
-          if (expert_ids[v] == cand_e) probabilities[v] = -10000.0f;
-        }
-      }
-    }
-    if (lane == 0 && renormalize) {
-      float s = 0.0f;
-#pragma unroll
-      for (int c = 0; c < kTopK; ++c) s += topk_weights[token * kTopK + c];
-      float inv_s = s > 0.0f ? 1.0f / s : 0.0f;
-#pragma unroll
-      for (int c = 0; c < kTopK; ++c) topk_weights[token * kTopK + c] *= inv_s;
-    }
+    warp_select_top8(probabilities, expert_ids, lane, renormalize,
+                     topk_weights + token * kTopK, topk_ids + token * kTopK);
   }
   __syncthreads();
   if (tid == 0) {
@@ -1009,7 +1010,7 @@ void w2_reduce_2stage_tma_kernel(
 //    4 warps (128 threads), 38 KiB SMEM -> 2 CTAs/SM = 340 concurrent CTAs!
 // ============================================================================
 
-template <bool UsePdl, bool Indirect, bool Compact>
+template <bool UsePdl, bool Indirect, bool Compact, bool SplitRows = false>
 __global__ __launch_bounds__(128, 2)
 void grouped_w1_silu_2stage_tma_kernel(
     uint8_t const* __restrict__ activation,
@@ -1042,7 +1043,28 @@ void grouped_w1_silu_2stage_tma_kernel(
   int const task = static_cast<int>(blockIdx.y);
   int expert = task;
   int first_row = 0;
-  if constexpr (Compact) {
+  if constexpr (SplitRows) {
+    // Find the owner of this routed row among 256 experts. Each warp
+    // searches 32 groups of eight, then the eight offsets in its group.
+    // Only the first row of each kBN tile issues work, so a hot expert
+    // can occupy multiple CTAs without a separate tile-map launch.
+    int const lane_id = threadIdx.x & 31;
+    int const group = __popc(__ballot_sync(
+        0xffffffffu, expert_offsets[(lane_id + 1) * 8] <= task));
+    if (group == 32) {
+      expert = num_experts;  // trailing padding
+    } else {
+      int const start = expert_offsets[group * 8 + min(lane_id, 8)];
+      int const index = __popc(__ballot_sync(
+          0xffffffffu, lane_id < 8 && start <= task)) - 1;
+      if (index < 0) {
+        expert = num_experts;
+      } else {
+        first_row = task - __shfl_sync(0xffffffffu, start, index);
+        expert = first_row % kBN == 0 ? group * 8 + index : num_experts;
+      }
+    }
+  } else if constexpr (Compact) {
     if (task >= compact_tiles[0].x) {
       if constexpr (UsePdl) {
         if (threadIdx.x == 0) cutlass::arch::launch_dependent_grids();
@@ -1094,7 +1116,7 @@ void grouped_w1_silu_2stage_tma_kernel(
       ? uint64_t(cute::TMA::CacheHintSm90::EVICT_FIRST)
       : uint64_t(cute::TMA::CacheHintSm90::EVICT_NORMAL);
 
-  int const row_limit = Compact ? min(rows, first_row + kBN) : rows;
+  int const row_limit = (Compact || SplitRows) ? min(rows, first_row + kBN) : rows;
   int global_stage = 0;
   uint32_t bar_phase = 0;
 
@@ -1463,46 +1485,8 @@ void quant_topk_noncoop_kernel(
       probs[i] *= inv_sum;
       if (isnan(probs[i]) || isinf(probs[i])) probs[i] = 0.0f;
     }
-    float selected_sum = 0.0f;
-#pragma unroll
-    for (int choice = 0; choice < kTopK; ++choice) {
-      float cand = probs[0];
-      int cand_e = eids[0];
-#pragma unroll
-      for (int i = 1; i < 8; ++i) {
-        if (probs[i] > cand) {
-          cand = probs[i];
-          cand_e = eids[i];
-        }
-      }
-#pragma unroll
-      for (int mask = 16; mask > 0; mask >>= 1) {
-        float const oc = __shfl_xor_sync(0xffffffffu, cand, mask);
-        int const oe = __shfl_xor_sync(0xffffffffu, cand_e, mask);
-        if (oc > cand || (oc == cand && oe < cand_e)) {
-          cand = oc;
-          cand_e = oe;
-        }
-      }
-      if (lane == 0) {
-        topk_weights[token * kTopK + choice] = cand;
-        topk_ids[token * kTopK + choice] = cand_e;
-        selected_sum += cand;
-      }
-      if (choice + 1 < kTopK) {
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          if (eids[i] == cand_e) probs[i] = -10000.0f;
-        }
-      }
-    }
-    if (lane == 0 && renormalize) {
-      float const inv_sel = selected_sum > 0.0f ? 1.0f / selected_sum : 0.0f;
-#pragma unroll
-      for (int choice = 0; choice < kTopK; ++choice) {
-        topk_weights[token * kTopK + choice] *= inv_sel;
-      }
-    }
+    warp_select_top8(probs, eids, lane, renormalize,
+                     topk_weights + token * kTopK, topk_ids + token * kTopK);
   }
 
   if constexpr (UsePdl) {

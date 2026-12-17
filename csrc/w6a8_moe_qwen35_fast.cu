@@ -427,7 +427,13 @@ void launch_grouped_w1_silu_mxfp8_fast(
   auto mw = make_fp6_tma_3d(const_cast<void*>(weight.data_ptr()), int64_t(num_experts) * kGateUp, kHidden, 32, 256);
   bool const indirect = source_tokens != nullptr;
   bool const compact = compact_tiles != nullptr;
-  int const grid_y = compact ? compact_grid_y : num_experts;
+  // Bound speculative CTAs to at most two per expert on average.
+  // Below half a route per expert, lookup costs outweigh the tail savings.
+  int64_t const routes = output.size(0);
+  bool const split_rows = !compact && indirect && use_pdl && num_experts == 256 &&
+                          routes >= num_experts / 2 && routes <= num_experts * 2;
+  int const grid_y = compact ? compact_grid_y
+                             : (split_rows ? static_cast<int>(routes) : num_experts);
   dim3 const grid(8, grid_y, 1);
 
   auto const* act_ptr = static_cast<uint8_t const*>(activation.data_ptr());
@@ -438,16 +444,18 @@ void launch_grouped_w1_silu_mxfp8_fast(
   auto* out_ptr = output.data_ptr<uint8_t>();
   auto* os_ptr = output_scales.data_ptr<uint8_t>();
 
-  auto run = [&]<bool Pdl, bool Ind, bool Cmp>() {
+  auto run = [&]<bool Pdl, bool Ind, bool Cmp, bool Split = false>() {
     auto err = mxfp_common::launch_dependent_kernel(
-        Pdl, grouped_w1_silu_2stage_tma_kernel<Pdl, Ind, Cmp>,
+        Pdl, grouped_w1_silu_2stage_tma_kernel<Pdl, Ind, Cmp, Split>,
         grid, 128, kSmemBytes, stream,
         act_ptr, as_ptr, ws_ptr, eo_ptr, so_ptr, source_tokens, compact_tiles,
         out_ptr, os_ptr, num_experts, mw);
     TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
   };
 
-  if (compact) {
+  if (split_rows) {
+    run.template operator()<true, true, false, true>();
+  } else if (compact) {
     run.template operator()<true, true, true>();
   } else if (indirect) {
     if (use_pdl) run.template operator()<true, true, false>();

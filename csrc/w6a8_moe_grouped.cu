@@ -35,6 +35,14 @@ static void dispatch_moe_grouped_typed(
       }
       [[fallthrough]];
     case 1:  // dir_sb_64x8_k256_wk2 (Stages=1 for k==256 -> 4 CTAs/SM!)
+      // TP2 W2: keep each 64-column weight tile across hot expert rows.
+      if (k == 256 && n_cols == 2048 && num_experts == 256) {
+        launch_moe_sb_direct_typed<ElementOut, 64, 8, 256, 1, 4, 8, 2, false, true>(
+            output, activation, activation_scales, weight, weight_scales,
+            expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
+            device_index, use_pdl);
+        return;
+      }
       if (k == 256) {
         launch_moe_sb_direct_typed<ElementOut, 64, 8, 256, 1, 4, 8, 2>(
             output, activation, activation_scales, weight, weight_scales,
