@@ -852,7 +852,7 @@ __device__ __forceinline__ void sb_prefetch_a_only(
 
 template <class ElementOut, int BM, int BN, int BK, int Stages,
           int WarpM, int Warps, int WarpK = 1, bool Sparse = false,
-          bool PrePdlWeightPrefetch = false>
+          bool PrePdlWeightPrefetch = false, bool ReuseWeights = false>
 __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
     const uint8_t* __restrict__ sw_bytes,
     const uint8_t* sa_bytes,
@@ -990,6 +990,13 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
             mbarrier_wait(&barriers[0], bar_phase);
             bar_phase ^= 1;
           }
+        } else if (ReuseWeights && row_base != 0) {
+          // The first row tile already loaded this expert's W and scales.
+          sb_prefetch_a_only<BM, BN, BK, Warps>(
+              storage, expert_sa, pn_global_a, pn_local_a, 0, expert_rows, k, hint_a, &ma, &barriers[0]);
+          asm volatile("cp.async.wait_group 0;");
+          mbarrier_wait(&barriers[0], bar_phase);
+          bar_phase ^= 1;
         } else {
           sb_prefetch_stage<BM, BN, BK, Warps>(
               storage, expert_sw, expert_sa,
@@ -1221,7 +1228,8 @@ __global__ __launch_bounds__(Warps * 32) void moe_sb_direct_gemm(
       }
     } else {
       static_assert(WarpK * Rows * Stride * 4 <= StageBytes * Stages);
-      auto* partial = reinterpret_cast<float*>(storage);
+      // The usual epilogue aliases W. Preserve it when more A tiles can follow.
+      auto* partial = reinterpret_cast<float*>(storage + (ReuseWeights ? StageBytes : 0));
 #pragma unroll
       for (int i = 0; i < TM; ++i) {
 #pragma unroll
@@ -1681,7 +1689,7 @@ void launch_moe_sb_typed(
 }
 
 template <class ElementOut, int BM, int BN, int BK, int Stages,
-          int WarpM, int Warps, int WarpK = 1, bool PrePdlWeightPrefetch = false>
+          int WarpM, int Warps, int WarpK = 1, bool PrePdlWeightPrefetch = false, bool ReuseWeights = false>
 void launch_moe_sb_direct_typed(
     at::Tensor& output,
     at::Tensor const& activation,
@@ -1693,7 +1701,12 @@ void launch_moe_sb_direct_typed(
     int num_experts, int total_rows, int n_cols, int k,
     int device_index, bool use_pdl) {
   constexpr int StageBytes = ((BM + BN) * (BK + BK / 32) + 1023) / 1024 * 1024;
-  constexpr int Bytes = StageBytes * Stages;
+  constexpr int PartialBytes = WarpK * BN * (BM + 8) * sizeof(float);
+  constexpr int Bytes = StageBytes * Stages + (ReuseWeights ? PartialBytes : 0);
+  if constexpr (ReuseWeights) {
+    static_assert(Stages == 1 && WarpK > 1 && !PrePdlWeightPrefetch);
+    TORCH_CHECK(k == BK, "Weight reuse requires a single K slab");
+  }
   static_assert(Bytes <= 99 * 1024, "moe_sb_direct exceeds SM120 99 KiB smem limit");
 
   auto stream = at::cuda::getCurrentCUDAStream(device_index);
@@ -1701,8 +1714,8 @@ void launch_moe_sb_direct_typed(
   // the two offset lookups. Include k >= 256 (TP2 W2) and total_rows <= 64 (B=8).
   bool const sparse = (num_experts == 256 || num_experts == 257) && total_rows <= 72 && k >= 256;
   auto fn = sparse
-      ? moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK, true, PrePdlWeightPrefetch>
-      : moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK, false, PrePdlWeightPrefetch>;
+      ? moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK, true, PrePdlWeightPrefetch, ReuseWeights>
+      : moe_sb_direct_gemm<ElementOut, BM, BN, BK, Stages, WarpM, Warps, WarpK, false, PrePdlWeightPrefetch, ReuseWeights>;
   struct SmemTag {};
   mxfp_common::configure_dynamic_smem<SmemTag, Bytes>(fn, device_index);
 

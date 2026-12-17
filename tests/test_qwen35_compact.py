@@ -146,3 +146,73 @@ def test_compact_contract(weights):
     short = replace(workspace, activated_scales=workspace.activated_scales[:1])
     with pytest.raises(RuntimeError, match="grouped MXFP8 scale storage"):
         mxfp6.qwen35_compact_gemm_out(short, hidden, logits, *weights)
+
+
+@pytest.mark.parametrize("rows", [127, 128, 257, 512, 513])
+def test_w1_split_rows_graph(weights, rows):
+    """Replay the same grid with changed hot experts and partial tiles."""
+    w1, scales, _, _ = weights
+    device = w1.device
+    x = torch.randint(0, 120, (64, 2048), dtype=torch.uint8, device=device)
+    sx = torch.full((128 * 64,), 119, dtype=torch.uint8, device=device)
+    src = torch.arange(rows, dtype=torch.int32, device=device) % len(x)
+    offsets = torch.zeros(257, dtype=torch.long, device=device)
+    scale_offsets = torch.zeros_like(offsets)
+    out = torch.empty((rows, 256), dtype=torch.uint8, device=device)
+    sout = out.new_empty((rows + 256 * 127) * 8)
+    ref, sref = torch.empty_like(out), torch.empty_like(sout)
+
+    def launch(y, sy, pdl):
+        mxfp6.qwen35_grouped_w1_silu_mxfp8_out(
+            y, sy, x, sx, w1, scales, offsets, scale_offsets,
+            use_pdl=pdl, source_tokens=src,
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        launch(out, sout, True)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            launch(out, sout, True)
+        for hot in [0, 7, 8, 255]:
+            counts = torch.zeros(256, dtype=torch.long, device=device)
+            counts[32:36] = torch.tensor([7, 8, 9, 17], device=device)
+            counts[hot] = rows - 41 - (hot == 8)
+            offsets[1:] = counts.cumsum(0)
+            scale_offsets[1:] = (((counts + 127) // 128) * 128).cumsum(0)
+            for buf in (out, sout, ref, sref):
+                buf.fill_(255)
+            launch(ref, sref, False)
+            graph.replay()
+            assert torch.equal(out, ref)
+            assert torch.equal(sout, sref)
+    torch.cuda.current_stream().wait_stream(stream)
+
+
+@pytest.mark.parametrize("renormalize", [False, True])
+def test_top8_ties_and_underflow(renormalize):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("SM120 required")
+    hidden = torch.zeros(8, 2048, device="cuda", dtype=torch.bfloat16)
+    logits = hidden.new_zeros(8, 256)
+    # Equal maxima within and across lanes, then all but one underflow.
+    winners = [0, 1, 2, 63, 64, 65, 128, 255]
+    logits[1, winners] = 1024
+    logits[2, 255] = 1024
+    ws, _ = _workspace(hidden)
+    mxfp6.qwen35_topk_quant_route_out(
+        ws.quantized, ws.input_scales, ws.packed_input_scales,
+        ws.topk_weights, ws.topk_ids, ws.permuted, ws.grouped_input_scales,
+        ws.expert_cursors, ws.expert_offsets, ws.scale_offsets,
+        ws.inverse_permutation, hidden, logits, source_tokens=ws.source_tokens,
+        renormalize=renormalize,
+    )
+    assert ws.topk_ids[:3].tolist() == [
+        list(range(8)), winners, [255, *range(7)]
+    ]
+    assert ws.topk_weights[:3].tolist() == [
+        [1 / (8 if renormalize else 256)] * 8,
+        [1 / 8] * 8,
+        [1.0] + [0.0] * 7,
+    ]

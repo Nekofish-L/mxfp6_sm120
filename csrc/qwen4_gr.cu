@@ -47,9 +47,10 @@ __device__ __forceinline__ int cutlass_sf_offset(int row, int group, int k) {
 
 // Exact UE8M0 ceil rule + E4M3 quantization for one 32-lane warp (1 element/lane).
 __device__ __forceinline__ uint8_t quantize_warp32(float x, uint8_t& scale) {
-  float mag = fabsf(x);
-#pragma unroll
-  for (int d = 16; d > 0; d >>= 1) mag = fmaxf(mag, __shfl_xor_sync(Mask, mag, d));
+  // Nonnegative FP32 magnitudes have the same ordering as their bits.
+  // Ignore NaNs as in the fmaxf tree, including the all-NaN scale floor.
+  float mag = fmaxf(fabsf(x), 0.f);
+  mag = __uint_as_float(__reduce_max_sync(Mask, __float_as_uint(mag)));
   float raw = fmaxf(mag * (1.f / 448.f), 1.e-30f);
   unsigned bits = (__float_as_uint(raw) + 0x007fffffu) & 0x7f800000u;
   scale = static_cast<uint8_t>(bits >> 23);
@@ -107,7 +108,7 @@ void launch_pdl(bool pdl, Kernel kernel, dim3 grid, int threads, size_t smem, cu
 // Stage A1 (Small/Mid-M): combine_norm + quant_xn (logical scales, NO W_inject)
 // Grid: (M * 4), Block: 256 (8 channels/thread; 4 threads = 32 elems = 1 group).
 // ============================================================================
-template <bool HasCombine, bool HasPrevInj, bool Pdl>
+template <bool HasCombine, bool HasPrevInj, bool Pdl, bool EarlyDown = false>
 __global__ void combine_norm_quant_small_kernel(
     const BFloat* res,
     const BFloat* prev_y,
@@ -129,6 +130,11 @@ __global__ void combine_norm_quant_small_kernel(
   uint4 nw_raw = __ldg(reinterpret_cast<const uint4*>(norm_w + s * Hidden + c));
   if constexpr (Pdl) cutlass::arch::wait_on_dependent_grids();
 
+  // For a single 8-row tile the down projection can prefetch its first
+  // weight slab now. It still waits before reading normalized activations.
+  if constexpr (Pdl && EarlyDown) {
+    if (tid == 0) cutlass::arch::launch_dependent_grids();
+  }
   uint4 r_raw = *reinterpret_cast<const uint4*>(res + (t * Streams + s) * Hidden + c);
   const BFloat* r_ptr = reinterpret_cast<const BFloat*>(&r_raw);
   BFloat r_bf[8];
@@ -167,7 +173,7 @@ __global__ void combine_norm_quant_small_kernel(
   total_sq = __shfl_sync(Mask, total_sq, 0);
   float rrms = rsqrtf(total_sq * (1.0f / Hidden) + eps);
 
-  if constexpr (Pdl) {
+  if constexpr (Pdl && !EarlyDown) {
     if (tid == 0) cutlass::arch::launch_dependent_grids();
   }
 
@@ -816,6 +822,9 @@ __global__ void up_smallm_l1_kernel(
   }
 
   __syncthreads();
+  // For the two-group tile, bypass the shared transpose when no
+  // downstream consumer needs a full 32-channel quantization group.
+  constexpr bool Direct = TileM == 16 && !EmitMxfp8 && !FuseSeGate;
   __shared__ BFloat s_mix[TileM][TileD];
   int g = lane >> 2;
   int s = g & 3;
@@ -835,13 +844,26 @@ __global__ void up_smallm_l1_kernel(
     p1 += __shfl_xor_sync(Mask, p1, 4); p1 += __shfl_xor_sync(Mask, p1, 8);
     p2 += __shfl_xor_sync(Mask, p2, 4); p2 += __shfl_xor_sync(Mask, p2, 8);
     p3 += __shfl_xor_sync(Mask, p3, 4); p3 += __shfl_xor_sync(Mask, p3, 8);
-    if (s == 0) {
+    if constexpr (Direct) {
+      if (s == 0) {
+        auto* dst = x_mix + m_base * Hidden + c_base;
+        if (m_base + r0 < m) {
+          dst[r0 * Hidden + dc_lo] = __float2bfloat16_rn(p0 * 0.25f);
+          dst[r0 * Hidden + dc_hi] = __float2bfloat16_rn(p2 * 0.25f);
+        }
+        if (m_base + r1 < m) {
+          dst[r1 * Hidden + dc_lo] = __float2bfloat16_rn(p1 * 0.25f);
+          dst[r1 * Hidden + dc_hi] = __float2bfloat16_rn(p3 * 0.25f);
+        }
+      }
+    } else if (s == 0) {
       s_mix[r0][dc_lo] = __float2bfloat16_rn(p0 * 0.25f);
       s_mix[r1][dc_lo] = __float2bfloat16_rn(p1 * 0.25f);
       s_mix[r0][dc_hi] = __float2bfloat16_rn(p2 * 0.25f);
       s_mix[r1][dc_hi] = __float2bfloat16_rn(p3 * 0.25f);
     }
   }
+  if constexpr (Direct) return;
   __syncthreads();
 
   int r = tid / 4;
@@ -1759,7 +1781,8 @@ fused_gr_forward(
                  static_cast<float>(eps));
     };
     if (hc && hpi) {
-      if (pdl) launch_k1(combine_norm_quant_small_kernel<true, true, true>);
+      if (pdl && m <= 8) launch_k1(combine_norm_quant_small_kernel<true, true, true, true>);
+      else if (pdl) launch_k1(combine_norm_quant_small_kernel<true, true, true>);
       else     launch_k1(combine_norm_quant_small_kernel<true, true, false>);
     } else if (hc) {
       if (pdl) launch_k1(combine_norm_quant_small_kernel<true, false, true>);

@@ -398,12 +398,21 @@ def test_w6a8_moe_rejects_legacy_dead_tile_n(bad_tile_n):
 
 
 
-@pytest.mark.parametrize("k,rows", [(512, 8), (2048, 32), (512, 63), (512, 64)])
+@pytest.mark.parametrize(
+    "k,rows,tile_n",
+    [
+        (512, 8, 0), (2048, 32, 0), (512, 63, 0), (512, 64, 0),
+        (256, 63, 0), (256, 257, 0),
+        (256, 63, -11), (256, 257, -11),
+    ],
+)
 @pytest.mark.parametrize("use_pdl", [False, True])
-def test_sparse_decode_graph_replay(k, rows, use_pdl):
+def test_sparse_decode_graph_replay(k, rows, tile_n, use_pdl):
     """Change expert ownership at replay, including hot experts and empty groups."""
     torch.manual_seed(123)
-    n = 128
+    # TP2 W2 uses weight reuse for ordinary dispatch and prefetch for
+    # tile_n=-11 with PDL. Exercise both sparse and expert-major grids.
+    n = 2048 if k == 256 else 128
     src = torch.randn(rows, k, device="cuda", dtype=torch.bfloat16)
     a, logical = mxfp6.quantize_mxfp8_logical(src)
     w = mxfp6.quantize_mxfp6(
@@ -432,9 +441,9 @@ def test_sparse_decode_graph_replay(k, rows, use_pdl):
         scales[:packed.numel()].copy_(packed.flatten())
         run(ref, 64)
         if i == 0:
-            run(out, 0)
+            run(out, tile_n)
             with torch.cuda.graph(graph):
-                run(out, 0)
+                run(out, tile_n)
         out.fill_(float("nan"))
         graph.replay()
         torch.testing.assert_close(out, ref, rtol=2e-3, atol=1e-2)
