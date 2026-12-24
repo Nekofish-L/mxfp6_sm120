@@ -60,6 +60,94 @@ def _route_scales(scales, ids, inverse, offsets, scale_offsets):
     return scales.flatten()[indices + group % 4]
 
 
+def test_qwen4_m64_is_explicit(monkeypatch):
+    """The shared 512-route geometry must not select Qwen4 for Qwen3.5."""
+    from mxfp6 import qwen4, qwen35
+
+    calls = []
+    monkeypatch.setattr(qwen4, "load_library", lambda: None)
+    monkeypatch.setattr(qwen35, "qwen35_topk_quant_route_out", lambda *a, **kw: None)
+    monkeypatch.setattr(qwen35, "grouped_gemm_w6a8_out", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        qwen35, "qwen35_grouped_w1_silu_mxfp8_out", lambda *a, **kw: calls.append("qwen35")
+    )
+    monkeypatch.setattr(
+        torch.ops.mxfp6, "qwen4_m64_grouped_w1_silu_mxfp8_out",
+        lambda *a, **kw: calls.append("qwen4"), raising=False,
+    )
+    hidden = torch.empty(64, 2048, dtype=torch.bfloat16)
+    ws, _ = _workspace(hidden)
+    mxfp6.qwen35_grouped_gemm_out(ws, hidden, None, None, None, None, None)
+    mxfp6.qwen4_m64_grouped_gemm_out(ws, hidden, None, None, None, None, None)
+    with pytest.raises(ValueError, match="Qwen4 M64"):
+        mxfp6.qwen4_m64_grouped_gemm_out(ws, hidden[:63], None, None, None, None, None)
+    assert calls == ["qwen35", "qwen4"]
+
+
+@pytest.mark.parametrize("renormalize", [True, False])
+def test_qwen4_m64_matches_direct_w1_eager_and_graph(weights, renormalize):
+    generator = torch.Generator(device="cuda").manual_seed(64)
+    hidden = torch.randn(64, 2048, device="cuda", dtype=torch.bfloat16, generator=generator)
+    logits = torch.randn(64, 256, device="cuda", dtype=torch.bfloat16, generator=generator)
+    w1, s1, w2, s2 = weights
+    # Vary the scale across K so rounding can distinguish the two W1 orders.
+    s1 = torch.empty_like(s1).random_(115, 124, generator=generator)
+    ws, out = _workspace(hidden)
+    ref, expected = _workspace(hidden)
+    # Direct routing needs separate input and permuted activation storage.
+    q = torch.empty_like(ref.quantized)
+    packed = torch.empty_like(ref.packed_input_scales)
+    gate_up = hidden.new_empty((512, 512))
+
+    def run():
+        mxfp6.qwen4_m64_grouped_gemm_out(ws, hidden, logits, w1, s1, w2, s2, renormalize)
+        mxfp6.qwen35_grouped_reduce_out(ws, out)
+
+    def check():
+        mxfp6.qwen35_topk_quant_route_out(
+            q, ref.input_scales, packed, ref.topk_weights, ref.topk_ids,
+            ref.permuted, ref.grouped_input_scales, ref.expert_cursors,
+            ref.expert_offsets, ref.scale_offsets, ref.inverse_permutation,
+            hidden, logits, grouped_output=gate_up, weight=w1, weight_scales=s1,
+            renormalize=renormalize,
+        )
+        mxfp6.silu_and_mul_mxfp8_grouped_out(
+            ref.activated, ref.activated_scales, gate_up,
+            ref.expert_offsets, ref.scale_offsets, use_pdl=True,
+        )
+        mxfp6.grouped_gemm_w6a8_out(
+            ref.routed_output, ref.activated, ref.activated_scales, w2, s2,
+            ref.expert_offsets, ref.scale_offsets, tile_n=-11, use_pdl=True,
+        )
+        mxfp6.qwen35_grouped_reduce_out(ref, expected)
+        assert torch.equal(ws.topk_ids, ref.topk_ids)
+        assert torch.equal(ws.topk_weights, ref.topk_weights)
+        rows, ref_rows = ws.inverse_permutation.long(), ref.inverse_permutation.long()
+        assert torch.equal(ws.activated[rows], ref.activated[ref_rows])
+        assert torch.equal(
+            _route_scales(ws.activated_scales, ws.topk_ids, rows, ws.expert_offsets, ws.scale_offsets),
+            _route_scales(ref.activated_scales, ref.topk_ids, ref_rows, ref.expert_offsets, ref.scale_offsets),
+        )
+        assert torch.equal(ws.routed_output[rows].view(torch.uint8), ref.routed_output[ref_rows].view(torch.uint8))
+        assert torch.equal(out.view(torch.uint8), expected.view(torch.uint8))
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        run()
+        check()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            run()
+        for active in (8, 48, 256):
+            hidden.normal_(generator=generator)
+            logits.normal_(generator=generator)
+            logits[:, active:].fill_(-128)
+            graph.replay()
+            check()
+    stream.synchronize()
+
+
 def _assert_matches_grouped(workspace, output, hidden, logits, weights):
     ids, topk = _generic_router(logits)
     w1, s1, w2, s2 = weights

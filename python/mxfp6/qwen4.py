@@ -1,8 +1,29 @@
-"""Fused Qwen4-35B-A3B gated residual kernels for SM120 across M=1..2048+."""
+"""Qwen4-35B-A3B gated residual and routed expert kernels for SM120."""
 
 import torch
 
 from ._loader import load_library
+from .qwen35 import Qwen35GroupedWorkspace, _grouped_gemm_out
+
+
+def qwen4_m64_grouped_gemm_out(
+    workspace: Qwen35GroupedWorkspace,
+    hidden: torch.Tensor,
+    router_logits: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scales: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scales: torch.Tensor,
+    renormalize: bool = True,
+) -> None:
+    """Write TP2 routed W2 output with the four-way grouped W1 order at M64."""
+    if hidden.shape != (64, 2048):
+        raise ValueError("Qwen4 M64 requires hidden shape [64,2048]")
+    load_library()
+    _grouped_gemm_out(
+        workspace, hidden, router_logits, w1, w1_scales, w2, w2_scales,
+        renormalize, torch.ops.mxfp6.qwen4_m64_grouped_w1_silu_mxfp8_out,
+    )
 
 
 def pack_qwen4_gr_weight(values: torch.Tensor, logical_scales: torch.Tensor):

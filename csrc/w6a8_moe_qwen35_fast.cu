@@ -419,7 +419,8 @@ void launch_grouped_w1_silu_mxfp8_fast(
     int compact_grid_y,
     bool use_pdl,
     int device_index,
-    cudaStream_t stream) {
+    cudaStream_t stream,
+    bool ordered_m64) {
   int const num_experts = static_cast<int>(weight.size(0));
   constexpr int kStageBytes = ((64 * 256 + 8 * 256 + 72 * 8) + 1023) / 1024 * 1024;  // 19456
   constexpr int kSmemBytes = kStageBytes * 2;  // 38912 <= 48 KiB -> 2 CTAs/SM!
@@ -444,16 +445,19 @@ void launch_grouped_w1_silu_mxfp8_fast(
   auto* out_ptr = output.data_ptr<uint8_t>();
   auto* os_ptr = output_scales.data_ptr<uint8_t>();
 
-  auto run = [&]<bool Pdl, bool Ind, bool Cmp, bool Split = false>() {
+  auto run = [&]<bool Pdl, bool Ind, bool Cmp, bool Split = false, bool Ordered = false>() {
     auto err = mxfp_common::launch_dependent_kernel(
-        Pdl, grouped_w1_silu_2stage_tma_kernel<Pdl, Ind, Cmp, Split>,
+        Pdl, grouped_w1_silu_2stage_tma_kernel<Pdl, Ind, Cmp, Split, Ordered>,
         grid, 128, kSmemBytes, stream,
         act_ptr, as_ptr, ws_ptr, eo_ptr, so_ptr, source_tokens, compact_tiles,
         out_ptr, os_ptr, num_experts, mw);
     TORCH_CHECK(err == cudaSuccess, cudaGetErrorString(err));
   };
 
-  if (split_rows) {
+  if (ordered_m64) {
+    TORCH_INTERNAL_ASSERT(split_rows && routes == 512);
+    run.template operator()<true, true, false, true, true>();
+  } else if (split_rows) {
     run.template operator()<true, true, false, true>();
   } else if (compact) {
     run.template operator()<true, true, true>();
