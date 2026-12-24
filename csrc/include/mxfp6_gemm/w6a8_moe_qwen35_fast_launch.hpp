@@ -210,6 +210,7 @@ void launch_grouped_w1_silu_mxfp8_fast(
     int compact_grid_y,
     bool use_pdl,
     int device_index,
-    cudaStream_t stream);
+    cudaStream_t stream,
+    bool ordered_m64 = false);
 
 }  // namespace mxfp6_w6a8_qwen35_fast

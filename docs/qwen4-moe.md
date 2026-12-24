@@ -11,6 +11,14 @@ This note documents the SM120 (RTX 5090, 170 SMs, 96 MiB L2) decode optimization
 
 Defined in `csrc/moe.cu` and exported via `python/mxfp6/ops.py` and `python/mxfp6/__init__.py`.
 
+### TP2 grouped experts at 64 physical rows
+
+`mxfp6.qwen4_m64_grouped_gemm_out(workspace, hidden, router_logits, w1, w1_scales, w2, w2_scales, renormalize=True)` takes BF16 hidden states of shape `[64, 2048]`, BF16 logits of shape `[64, 256]` and the packed weights of 256 routed experts with 256 intermediate channels per rank. Use a `Qwen35GroupedWorkspace` sized for 64 rows. The helper writes `workspace.routed_output`. Call `qwen35_grouped_reduce_out` to combine the eight routes per token.
+
+The dedicated `torch.ops.mxfp6.qwen4_m64_grouped_w1_silu_mxfp8_out` reads quantized inputs by source token. For each 512 consecutive K elements, it accumulates four 128-element slices into separate FP32 partials. It adds those partials in order before rounding gate and up to BF16, then rounds the SiLU result and product to BF16 before MXFP8 quantization. The existing grouped W2 dispatch remains in use.
+
+Select this helper explicitly for Qwen4 TP2 on SM120 with 16-byte aligned W1 weights and the fast kernels enabled. Other shapes and builds without the operator should keep their existing schedule. The Qwen3.5 entry point retains its sequential W1 accumulation even at 512 routes.
+
 ## 2. Key Optimizations & Architectural Analysis
 
 Comparing against NVFP4 decode kernels in `/data1/lxy/basalt` (`src/kernels/cuda/moe_ffn.cu`, `src/kernels/cuda/expert_plan.cu`, `src/kernels/cuda/moe_tile.cu`, `docs/precision/qwen35moe.md`), cold-weight bit-width scaling alone does not explain why naive MXFP6 decode trailed: fixed launch/sync overhead, non-Tensor-Core shapes, missing PDL overlap, and L2 weight prefetch latency dominated small- and mid-batch latency (`hot_a_cold_w_us`). Closing those gaps produced the following optimizations:

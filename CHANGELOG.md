@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Added
+
+- Added `qwen4_m64_grouped_gemm_out` for Qwen4-35B-A3B TP2 at 64 physical rows. It fuses W1, SiLU and MXFP8 quantization while preserving the four-way FP32 accumulation order of grouped W1. Existing Qwen3.5 entry points keep their original dispatch.
+
 ### Removed
 
 - Removed W6A6 GEMM, including `torch.ops.mxfp6.gemm`, `mxfp6.gemm_packed`,

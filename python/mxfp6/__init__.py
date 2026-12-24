@@ -70,7 +70,12 @@ from .ops import (
     workspace_barriers_zero,
     workspace_stats,
 )
-from .qwen4 import pack_qwen4_gr_weight, qwen4_gr_decode, qwen4_gr_forward
+from .qwen4 import (
+    pack_qwen4_gr_weight,
+    qwen4_gr_decode,
+    qwen4_gr_forward,
+    qwen4_m64_grouped_gemm_out,
+)
 from .qwen35 import (
     Qwen35GroupedWorkspace,
     Qwen35MoeB1Workspace,
@@ -130,6 +135,7 @@ __all__ = [
     "pack_qwen4_gr_weight",
     "qwen4_gr_decode",
     "qwen4_gr_forward",
+    "qwen4_m64_grouped_gemm_out",
     "pack_grouped_scales",
     "pack_operand",
     "pack_scales",

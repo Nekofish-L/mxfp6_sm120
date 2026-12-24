@@ -201,6 +201,23 @@ def qwen35_grouped_gemm_out(
     renormalize: bool = True,
 ) -> None:
     """Queue the fused router and indirect routed GEMMs into ``workspace``."""
+    _grouped_gemm_out(
+        workspace, hidden, router_logits, w1, w1_scales, w2, w2_scales,
+        renormalize, qwen35_grouped_w1_silu_mxfp8_out,
+    )
+
+
+def _grouped_gemm_out(
+    workspace: Qwen35GroupedWorkspace,
+    hidden: torch.Tensor,
+    router_logits: torch.Tensor,
+    w1: torch.Tensor,
+    w1_scales: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scales: torch.Tensor,
+    renormalize: bool,
+    w1_op,
+) -> None:
     qwen35_topk_quant_route_out(
         workspace.quantized,
         workspace.input_scales,
@@ -218,7 +235,7 @@ def qwen35_grouped_gemm_out(
         source_tokens=workspace.source_tokens,
         renormalize=renormalize,
     )
-    qwen35_grouped_w1_silu_mxfp8_out(
+    w1_op(
         workspace.activated,
         workspace.activated_scales,
         workspace.quantized,

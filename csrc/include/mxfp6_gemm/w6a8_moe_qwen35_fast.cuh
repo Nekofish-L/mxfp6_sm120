@@ -1010,7 +1010,8 @@ void w2_reduce_2stage_tma_kernel(
 //    4 warps (128 threads), 38 KiB SMEM -> 2 CTAs/SM = 340 concurrent CTAs!
 // ============================================================================
 
-template <bool UsePdl, bool Indirect, bool Compact, bool SplitRows = false>
+template <bool UsePdl, bool Indirect, bool Compact, bool SplitRows = false,
+          bool OrderedM64 = false>
 __global__ __launch_bounds__(128, 2)
 void grouped_w1_silu_2stage_tma_kernel(
     uint8_t const* __restrict__ activation,
@@ -1172,6 +1173,9 @@ void grouped_w1_silu_2stage_tma_kernel(
     prefetch(global_stage, 0);
 
     float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    // Qwen4 M64 grouped W1 uses BK=512 with four K warps. Each warp
+    // accumulates the same 128-wide slice across all four K tiles.
+    float parts[4][4] = {};
     int const sf_a_r = wm + row_in_atom + (lane & 1) * 8;
     int const sf_b_r = row_in_atom;
     int const local_wm = (warp & 1) * 16;
@@ -1197,7 +1201,7 @@ void grouped_w1_silu_2stage_tma_kernel(
       uint32_t const sfb0 = *reinterpret_cast<uint32_t const*>(sm + kStageA + kStageB + kBM * 8 + sf_b_r * 8);
       uint32_t const sfb1 = *reinterpret_cast<uint32_t const*>(sm + kStageA + kStageB + kBM * 8 + sf_b_r * 8 + 4);
 
-      auto step = [&]<uint16_t Bid>(int kk, uint32_t sfa, uint32_t sfb) {
+      auto step = [&]<uint16_t Bid, int Half>(int kk, uint32_t sfa, uint32_t sfb) {
         uint32_t a0, a1, a2, a3, b0, b1;
         auto const* pa = reinterpret_cast<cute::uint128_t const*>(
             sm_half + sm_index<kBK, kPairs>(local_wm + (lane & 15), kk + ((lane >> 4) << 4)));
@@ -1205,17 +1209,28 @@ void grouped_w1_silu_2stage_tma_kernel(
         auto const* pb = reinterpret_cast<cute::uint128_t const*>(
             sm + kStageA + sm_index<kBK, kBN>(lane & 7, kk + (((lane >> 3) & 1) << 4)));
         cute::SM75_U32x2_LDSM_N::copy(*pb, b0, b1);
-        mma_e3m2_e4m3<Bid>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+        if constexpr (OrderedM64) {
+          auto issue = [&](float* v) {
+            mma_e3m2_e4m3<Bid>(v[0], v[1], v[2], v[3], a0, a1, a2, a3, b0, b1, sfa, sfb);
+          };
+          if ((it & 1) == 0) {
+            issue(parts[Half]);
+          } else {
+            issue(parts[2 + Half]);
+          }
+        } else {
+          mma_e3m2_e4m3<Bid>(acc0, acc1, acc2, acc3, a0, a1, a2, a3, b0, b1, sfa, sfb);
+        }
       };
 
-      step.template operator()<0>(0, sfa0, sfb0);
-      step.template operator()<1>(32, sfa0, sfb0);
-      step.template operator()<2>(64, sfa0, sfb0);
-      step.template operator()<3>(96, sfa0, sfb0);
-      step.template operator()<0>(128, sfa1, sfb1);
-      step.template operator()<1>(160, sfa1, sfb1);
-      step.template operator()<2>(192, sfa1, sfb1);
-      step.template operator()<3>(224, sfa1, sfb1);
+      step.template operator()<0, 0>(0, sfa0, sfb0);
+      step.template operator()<1, 0>(32, sfa0, sfb0);
+      step.template operator()<2, 0>(64, sfa0, sfb0);
+      step.template operator()<3, 0>(96, sfa0, sfb0);
+      step.template operator()<0, 1>(128, sfa1, sfb1);
+      step.template operator()<1, 1>(160, sfa1, sfb1);
+      step.template operator()<2, 1>(192, sfa1, sfb1);
+      step.template operator()<3, 1>(224, sfa1, sfb1);
 
       if (++global_stage == kStages) {
         global_stage = 0;
@@ -1225,6 +1240,15 @@ void grouped_w1_silu_2stage_tma_kernel(
     }
 
     {
+      if constexpr (OrderedM64) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+          acc0 = __fadd_rn(acc0, parts[k][0]);
+          acc1 = __fadd_rn(acc1, parts[k][1]);
+          acc2 = __fadd_rn(acc2, parts[k][2]);
+          acc3 = __fadd_rn(acc3, parts[k][3]);
+        }
+      }
       int const m0 = wm + row_in_atom;
       int const m1 = m0 + 8;
       int const n0 = (lane & 3) * 2;

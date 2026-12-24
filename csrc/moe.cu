@@ -4213,7 +4213,8 @@ void launch_reduce(
 
 }  // namespace direct_moe
 
-void qwen35_grouped_w1_silu_mxfp8_out_cuda(
+template <bool OrderedM64>
+void grouped_w1_silu_mxfp8_out_cuda(
     at::Tensor& output,
     at::Tensor& output_scales,
     at::Tensor const& activation,
@@ -4298,8 +4299,18 @@ void qwen35_grouped_w1_silu_mxfp8_out_cuda(
       properties.major == 12 && properties.minor == 0,
       "fused grouped W1 requires SM120");
   auto stream = c10::cuda::getCurrentCUDAStream(activation.get_device());
-  if (!qwen35_fast_disabled() &&
-      (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0) {
+  bool const use_fast = !qwen35_fast_disabled() &&
+      (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0;
+  if constexpr (OrderedM64) {
+    TORCH_CHECK(
+        activation.size(0) == 64 && weight.size(0) == 256 &&
+            source_tokens_ptr && rows == 512 && use_pdl &&
+            activation_scales.numel() >= 128 * 64,
+        "Qwen4 M64 W1 requires 64 tokens, 256 experts, 512 indirect routes, "
+        "packed input scales and PDL");
+    TORCH_CHECK(use_fast, "Qwen4 M64 W1 requires the aligned SM120 fast path");
+  }
+  if (use_fast) {
     if (weight.size(0) == 256 && rows >= 768 && rows <= 1024) {
       mxfp6_w6a8_qwen35_fast::launch_grouped_w1_silu_compact_from_offsets_fast(
           output, output_scales, activation, activation_scales,
@@ -4311,7 +4322,7 @@ void qwen35_grouped_w1_silu_mxfp8_out_cuda(
           output, output_scales, activation, activation_scales,
           weight, weight_scales, expert_offsets, scale_offsets,
           source_tokens_ptr, nullptr, 0, use_pdl,
-          activation.get_device(), stream.stream());
+          activation.get_device(), stream.stream(), OrderedM64);
     }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
@@ -11383,6 +11394,12 @@ TORCH_LIBRARY_FRAGMENT(mxfp6, m) {
       "Tensor expert_offsets, Tensor scale_offsets, "
       "bool use_pdl=False, Tensor? source_tokens=None) -> ()");
   m.def(
+      "qwen4_m64_grouped_w1_silu_mxfp8_out("
+      "Tensor(a!) output, Tensor(b!) output_scales, Tensor activation, "
+      "Tensor activation_scales, Tensor weight, Tensor weight_scales, "
+      "Tensor expert_offsets, Tensor scale_offsets, "
+      "bool use_pdl, Tensor? source_tokens) -> ()");
+  m.def(
       "moe_reduce_out(Tensor(a!) output, Tensor routed_output, "
       "Tensor topk_weights, Tensor inverse_permutation, "
       "Tensor? shared_output=None, Tensor? shared_gate=None, "
@@ -11473,7 +11490,10 @@ TORCH_LIBRARY_IMPL(mxfp6, CUDA, m) {
   m.impl(
       "qwen35_grouped_w1_silu_mxfp8_out",
       &mxfp6_gemm::torch_ext::
-          qwen35_grouped_w1_silu_mxfp8_out_cuda);
+          grouped_w1_silu_mxfp8_out_cuda<false>);
+  m.impl(
+      "qwen4_m64_grouped_w1_silu_mxfp8_out",
+      &mxfp6_gemm::torch_ext::grouped_w1_silu_mxfp8_out_cuda<true>);
   m.impl(
       "moe_reduce_out",
       &mxfp6_gemm::torch_ext::moe_reduce_out_cuda);
