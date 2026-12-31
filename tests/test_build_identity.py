@@ -194,6 +194,8 @@ else:
         self.assertEqual(output.returncode, 0, output.stdout)
         wheel = next((source / "dist").glob("*.whl"))
         with zipfile.ZipFile(wheel) as archive:
+            for policy in (ROOT / "python/mxfp6").glob("*_dispatch.json"):
+                self.assertEqual(archive.read("mxfp6/" + policy.name), policy.read_bytes())
             info = json.loads(archive.read("mxfp6/build_info.json"))
             self.assertEqual(info["runtime"], self.runtime)
             for name in ("mxfp6_torch.so", "mxfp8_torch.so"):

@@ -23,6 +23,7 @@
 #include "cutlass/util/packed_stride.hpp"
 #include "mxfp6_gemm/kernel_grouped.hpp"
 #include "mxfp6_gemm/quantization.hpp"
+#include "mxfp6_gemm/qwen35_tp2.hpp"
 #include "mxfp6_gemm/w6a8_moe_dispatch_policy.hpp"
 #include "mxfp6_gemm/w6a8_moe_grouped_launch.hpp"
 #include "mxfp6_gemm/w6a8_moe_qwen35_fast_launch.hpp"
@@ -8108,9 +8109,25 @@ void launch_moe_grouped_policy(
     int k,
     int device_index,
     int sm_count,
-    bool use_pdl) {
-  int const cfg_id = mxfp6_w6a8_moe_dispatch::select_moe_config(
+    bool use_pdl,
+    bool pre_pdl_w2 = false) {
+  int cfg_id = mxfp6_w6a8_moe_dispatch::select_moe_config(
       total_rows, num_experts, n_cols, k, sm_count);
+  bool const w2 = num_experts == 256 && n_cols == 2048 && k == 256;
+  bool const w1 = num_experts == 256 && n_cols == 512 && k == 2048;
+  // Both indirect W2 and generic prefill can select split-K (0/1).
+  // Config 2 preserves v5's K order without changing larger ordered tiles.
+  if (cfg_id < 2 && (w1 || w2) && output.scalar_type() == at::kBFloat16 &&
+      mxfp6_gemm::qwen35_tp2_compat(device_index)) {
+    cfg_id = 2;
+  }
+  if (pre_pdl_w2 && use_pdl && w2 && cfg_id == 1) {
+    mxfp6_w6a8_moe_grouped::launch_moe_sb_direct_pre_pdl(
+        output, activation, activation_scales, weight, weight_scales,
+        expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
+        device_index, use_pdl);
+    return;
+  }
   mxfp6_w6a8_moe_grouped::launch_moe_grouped(
       output, activation, activation_scales, weight, weight_scales,
       expert_offsets, scale_offsets, num_experts, total_rows, n_cols, k,
@@ -8233,22 +8250,13 @@ void grouped_gemm_w6a8_out_cuda(
       (k % 128 == 0) &&
       (reinterpret_cast<uintptr_t>(weight.data_ptr()) & 15) == 0 &&
       (reinterpret_cast<uintptr_t>(activation.data_ptr()) & 15) == 0) {
-    if (selected_tile_n == -11 && use_pdl &&
-        num_experts == 256 && n == 2048 && k == 256 &&
-        mxfp6_w6a8_moe_dispatch::select_moe_config(
-            static_cast<int>(m), 256, 2048, 256, properties.multiProcessorCount) == 1) {
-      mxfp6_w6a8_moe_grouped::launch_moe_sb_direct_pre_pdl(
-          output, activation, activation_scales, weight, weight_scales,
-          expert_offsets, scale_offsets, 256, static_cast<int>(m), 2048, 256,
-          device_index, use_pdl);
-      return;
-    }
     launch_moe_grouped_policy(
         output, activation, activation_scales, weight, weight_scales,
         expert_offsets, scale_offsets,
         static_cast<int>(num_experts), static_cast<int>(m),
         static_cast<int>(n), static_cast<int>(k),
-        device_index, properties.multiProcessorCount, use_pdl);
+        device_index, properties.multiProcessorCount, use_pdl,
+        /*pre_pdl_w2=*/selected_tile_n == -11);
     return;
   }
   if (selected_tile_n == 0) {
@@ -10186,7 +10194,9 @@ void qwen35_router_quant_out_cuda(
   at::Tensor const* shared_gate_weight = separate_shared
       ? &*shared_gate_weight_arg
       : nullptr;
-  if (!qwen35_fast_disabled()) {
+  // The fast router changes the FP32 reduction order before BF16 rounding.
+  if (!qwen35_fast_disabled() &&
+      !mxfp6_gemm::qwen35_tp2_compat(hidden.get_device())) {
     mxfp6_w6a8_qwen35_fast::launch_router_quant_fast(
         quantized, logical_scales, routed_logits,
         topk_weights, topk_ids, shared_gate,

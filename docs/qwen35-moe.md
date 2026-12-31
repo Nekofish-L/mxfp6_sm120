@@ -13,11 +13,11 @@ shared-expert reduction. Larger batches use indirect routing, a TMA W1 path
 over the checkpoint's interleaved gate/up projection and a sparse grouped W2
 path.
 
-For the measured combined-weight B4 path, two split-K CTAs form a thread-block
-cluster. The lead CTA reduces both partials through distributed shared memory,
-avoiding the global partial-buffer round trip and grid-wide barrier. B4 W2 uses
-packed-vector loads. Other small-batch, separate-shared and compact fallback
-paths keep their existing schedules.
+## Qwen3.5-35B-A3B TP2 compatibility
+
+With the v6 W6A8 ABI, a dedicated SM120 worker can enable the BF16 reduction policy using `torch.ops.mxfp6.set_qwen35_tp2_compat(anchor, True)` after loading the native library. Use a CUDA tensor on the worker device as `anchor`. Set `MXFP6_AUTOTUNE=off` and enable the policy before workspace planning and graph capture. The setting applies to the device for the lifetime of the worker or until explicitly disabled.
+
+The policy preserves the v5 projection reduction order, including Stream-K for underfilled prefill waves. It selects ordered reductions for the grouped expert GEMMs and the small-batch router. For the four-token W1 path with combined weights, two CTAs split the input at K=1024 and combine their FP32 partials before rounding to BF16. Qwen4 uses the default v6 dispatch.
 
 The implementation preserves CUDA Graph capture requirements by using
 caller-owned persistent workspaces. Dependent small-batch grids synchronize

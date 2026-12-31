@@ -4,7 +4,13 @@
 
 ### Added
 
+- Added [`set_qwen35_tp2_compat`](docs/qwen35-moe.md#qwen35-35b-a3b-tp2-compatibility) to preserve v5 accumulation order for Qwen3.5-35B-A3B TP2 workers using the v6 W6A8 ABI. The policy is disabled by default.
+
 - Added `qwen4_m64_grouped_gemm_out` for Qwen4-35B-A3B TP2 at 64 physical rows. It fuses W1, SiLU and MXFP8 quantization while preserving the four-way FP32 accumulation order of grouped W1. Existing Qwen3.5 entry points keep their original dispatch.
+
+### Fixed
+
+- Include the W6A8 MoE dispatch table in source distributions and wheels so the policy header can be regenerated during a source build.
 
 ### Removed
 

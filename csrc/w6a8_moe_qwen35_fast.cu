@@ -1,3 +1,4 @@
+#include "mxfp6_gemm/qwen35_tp2.hpp"
 #include "mxfp6_gemm/w6a8_moe_qwen35_fast.cuh"
 
 namespace mxfp6_w6a8_qwen35_fast {
@@ -128,7 +129,10 @@ void launch_w1_splitk_silu_mxfp8_fast(
   } else if (include_shared) {
     if (tokens == 1) run.template operator()<1, 4, true, false>();
     else if (tokens == 2) run.template operator()<2, 2, true, false>();
-    else if (tokens == 4) run.template operator()<4, 1, true, false>();
+    // Match the two contiguous K partitions of the TP2 four-token W1.
+    else if (tokens == 4 && mxfp6_gemm::qwen35_tp2_compat(device_index)) {
+      run.template operator()<4, 2, true, false>();
+    } else if (tokens == 4) run.template operator()<4, 1, true, false>();
     else run.template operator()<8, 1, true, false>();
   } else {
     if (tokens == 1) run.template operator()<1, 4, false, false>();

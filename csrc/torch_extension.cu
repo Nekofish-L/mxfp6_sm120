@@ -11,6 +11,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -26,6 +27,7 @@
 #include "mxfp6_gemm/kernel_swapped.hpp"
 #include "mxfp6_gemm/packing.hpp"
 #include "mxfp6_gemm/quantization.hpp"
+#include "mxfp6_gemm/qwen35_tp2.hpp"
 #include "mxfp6_gemm/w6a8_dispatch_policy.hpp"
 #include "mxfp6_gemm/w6a8_launch.hpp"
 #include "mxfp_common/launch_utils.cuh"
@@ -106,6 +108,16 @@ struct W6A8LaunchConfig {
 std::shared_mutex w6a8_overrides_mutex;
 std::unordered_map<W6A8ShapeKey, W6A8LaunchConfig, W6A8ShapeKeyHash>
     w6a8_overrides;
+std::unordered_set<int> qwen35_tp2_devices;
+
+void set_qwen35_tp2_compat_cuda(at::Tensor const& anchor, bool enabled) {
+  std::unique_lock<std::shared_mutex> lock(w6a8_overrides_mutex);
+  if (enabled) {
+    qwen35_tp2_devices.insert(anchor.get_device());
+  } else {
+    qwen35_tp2_devices.erase(anchor.get_device());
+  }
+}
 
 using mxfp_common::WorkspaceLayout;
 using mxfp_common::WorkspaceSelection;
@@ -553,8 +565,29 @@ at::Tensor launch_w6a8_policy(at::Tensor const& a,
         override_config.splits);
   }
 
-  auto const cfg = mxfp6_w6a8_policy::select_config(
-      m, n, k, sm_count, stream_k_enabled());
+  bool const compat = output_dtype == at::kBFloat16 &&
+      ((k == 2048 && (n == 512 || n == 2048 || n == 4608 || n == 6144)) ||
+       (k == 256 && n == 2048)) &&
+      mxfp6_gemm::qwen35_tp2_compat(device_index);
+  auto cfg = mxfp6_w6a8_policy::select_config(
+      m, n, k, sm_count, !compat && stream_k_enabled());
+  if (compat) {
+    // Match v5's FP32 reduction order. Its underfilled prefill waves used
+    // Stream-K, so forcing a serial reduction everywhere also changes logits.
+    if (m > 128) {
+      int64_t const tiles = ((m + 127) / 128) * (n / 128);
+      int64_t const tail = tiles % sm_count;
+      if (stream_k_enabled() && k >= 2048 &&
+          (tiles < sm_count ||
+           (tiles <= 4LL * sm_count && tail > 0 && tail < sm_count / 2))) {
+        cfg = {16, 1, 1, 0};
+      }
+    } else if (cfg.config_id <= 8 && cfg.config_id != 2 &&
+               cfg.config_id != 5 && cfg.config_id != 7) {
+      // Replace only the split reductions with single-WarpK or pipe tiles.
+      cfg = {m <= 8 ? 2 : m <= 16 ? 5 : m <= 32 ? 7 : 10, 1, 1, 0};
+    }
+  }
   return launch_w6a8_config(
       a, b, sfa, sfb, m, n, k, alpha, device_index, sm_count,
       cfg.config_id, cfg.swizzle, cfg.raster_order, output_dtype, use_pdl,
@@ -761,7 +794,13 @@ bool set_workspace_collection_cuda(at::Tensor const& anchor, bool enabled) {
 
 }  // namespace
 
+bool mxfp6_gemm::qwen35_tp2_compat(int device) {
+  std::shared_lock<std::shared_mutex> lock(w6a8_overrides_mutex);
+  return qwen35_tp2_devices.count(device) != 0;
+}
+
 TORCH_LIBRARY(mxfp6, m) {
+  m.def("set_qwen35_tp2_compat(Tensor anchor, bool enabled) -> ()");
   m.def("gemm_w6a8(Tensor a, Tensor b, Tensor sfa, Tensor sfb, "
         "int m, int n, int k, float alpha=1.0, "
         "ScalarType? out_dtype=None, bool use_pdl=False) -> Tensor");
@@ -814,6 +853,7 @@ TORCH_LIBRARY_IMPL(mxfp6, CUDA, m) {
   m.impl("gemm_from_float_config", &gemm_from_float_config_cuda);
   m.impl("set_w6a8_config", &set_w6a8_config_cuda);
   m.impl("w6a8_config_abi", &w6a8_config_abi_cuda);
+  m.impl("set_qwen35_tp2_compat", &set_qwen35_tp2_compat_cuda);
   m.impl("begin_workspace_planning", &begin_workspace_planning_cuda);
   m.impl("finalize_workspace_planning", &finalize_workspace_planning_cuda);
   m.impl("workspace_stats", &workspace_stats_cuda);
